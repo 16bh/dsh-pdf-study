@@ -1,3 +1,4 @@
+import { once } from 'node:events'
 import { createHash, randomUUID } from 'node:crypto'
 import { constants, createWriteStream } from 'node:fs'
 import { access, link, mkdir, open, readFile, realpath, rename, stat, unlink, writeFile } from 'node:fs/promises'
@@ -7,7 +8,7 @@ import { Transform } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 
 const idPattern = /^[a-f0-9]{32}$/
-const annotationIdPattern = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/
+const uuidPattern = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/
 const defaultDirectory = join(homedir(), 'Documents', 'deepseek-harness', 'PDF')
 
 function fail(status, message) {
@@ -42,7 +43,7 @@ function annotationNote(note) {
 
 function annotationData(payload, book) {
   const { id, page, rects, text } = payload
-  if (typeof id !== 'string' || !annotationIdPattern.test(id)
+  if (typeof id !== 'string' || !uuidPattern.test(id)
     || !Number.isSafeInteger(page) || page < 1 || page > (book.pages || 1000000)
     || typeof text !== 'string' || text.length > 2000 || !text.trim()
     || !Array.isArray(rects) || !rects.length || rects.length > 192
@@ -52,6 +53,18 @@ function annotationData(payload, book) {
     fail(400, '选区无效，请在同一页选中文字后重试。')
   }
   return { id, page, rects, text: text.trim(), note: annotationNote(payload.note) }
+}
+
+function chatInput(payload, book) {
+  const { id, question, source } = payload
+  if (typeof id !== 'string' || !uuidPattern.test(id) || typeof question !== 'string'
+    || !question.trim() || question.length > 2000) fail(400, '请输入不超过 2000 字的问题。')
+  if (source !== undefined && (!source || !Number.isSafeInteger(source.page)
+    || source.page < 1 || source.page > (book.pages || 1000000)
+    || typeof source.text !== 'string' || !source.text.trim() || source.text.length > 9000)) {
+    fail(400, 'PDF 引用无效，请重新划选。')
+  }
+  return { id, question: question.trim(), ...(source && { source: { page: source.page, text: source.text.trim() } }) }
 }
 
 function documentName(value) {
@@ -84,8 +97,9 @@ async function saveUpload(req, directory, name) {
   }
 }
 
-export function createLibraryHandler(connection, statePath = join(homedir(), '.dsh', 'dsh-pdf-study', 'library.json')) {
+export function createLibraryHandler(connection, statePath = join(homedir(), '.dsh', 'dsh-pdf-study', 'library.json'), answerQuestion) {
   let tail = Promise.resolve()
+  const answering = new Set()
 
   async function readStored(path, fallback) {
     try { return JSON.parse(await readFile(path, 'utf8')) }
@@ -143,7 +157,7 @@ export function createLibraryHandler(connection, statePath = join(homedir(), '.d
       json(res, 200, saved)
       return
     }
-    if (annotationIdPattern.test(annotationId ?? '') && req.method === 'PATCH') {
+    if (uuidPattern.test(annotationId ?? '') && req.method === 'PATCH') {
       const { note } = await readJson(req)
       const value = annotationNote(note)
       const saved = await updateStored(path, [], annotations => {
@@ -155,7 +169,7 @@ export function createLibraryHandler(connection, statePath = join(homedir(), '.d
       json(res, 200, saved)
       return
     }
-    if (annotationIdPattern.test(annotationId ?? '') && req.method === 'DELETE') {
+    if (uuidPattern.test(annotationId ?? '') && req.method === 'DELETE') {
       await updateStored(path, [], annotations => {
         const index = annotations.findIndex(item => item.id === annotationId)
         if (index !== -1) annotations.splice(index, 1)
@@ -164,6 +178,68 @@ export function createLibraryHandler(connection, statePath = join(homedir(), '.d
       return
     }
     fail(404, '找不到批注操作。')
+  }
+
+  async function handleChat(req, res, bookId) {
+    const book = record(await readState(), bookId)
+    const path = join(dirname(statePath), 'chat', book.id + '.json')
+    if (req.method === 'GET') {
+      json(res, 200, { turns: await readStored(path, []) })
+      return
+    }
+    if (req.method !== 'POST') fail(404, '找不到问答操作。')
+    if (!answerQuestion) fail(503, '阅读问答服务暂不可用。')
+    const turn = chatInput(await readJson(req, 49152), book)
+    if (answering.has(book.id)) fail(409, '这本书已有问题正在回答。')
+    answering.add(book.id)
+    const disconnect = new AbortController()
+    const deadline = AbortSignal.timeout(120000)
+    const signal = AbortSignal.any([disconnect.signal, deadline])
+    const onClose = () => disconnect.abort()
+    res.once('close', onClose)
+    async function send(event) {
+      signal.throwIfAborted()
+      if (!res.write(JSON.stringify(event) + '\n')) await once(res, 'drain', { signal })
+    }
+    try {
+      const history = await readStored(path, [])
+      signal.throwIfAborted()
+      res.writeHead(200, {
+        'content-type': 'application/x-ndjson; charset=utf-8', 'cache-control': 'no-store',
+        'x-content-type-options': 'nosniff',
+      })
+      const previous = history.find(item => item.id === turn.id)
+      if (previous) {
+        await send({ type: 'done', turn: previous })
+        return
+      }
+      if (!turn.source && !history.length) throw new Error('请先选中文字，或使用「问本页」。')
+
+      let answer = ''
+      let route
+      for await (const event of answerQuestion({ book, history, turn, signal })) {
+        if (event.type === 'model') route = { model: event.model, provider: event.provider }
+        if (event.type === 'delta') answer += event.text
+        await send(event)
+      }
+      if (!route || !answer.trim()) throw new Error('模型没有返回正文，请重试。')
+      const saved = await updateStored(path, [], turns => {
+        signal.throwIfAborted()
+        const completed = { ...turn, ...route, answer: answer.trim() }
+        turns.push(completed)
+        return completed
+      })
+      await send({ type: 'done', turn: saved })
+    } catch (error) {
+      if (res.destroyed || disconnect.signal.aborted) return
+      if (!res.headersSent) throw error
+      const message = deadline.aborted ? '回答超时，请重试。' : error.message
+      res.write(JSON.stringify({ type: 'error', message }) + '\n')
+    } finally {
+      answering.delete(book.id)
+      res.off('close', onClose)
+      if (res.headersSent && !res.destroyed) res.end()
+    }
   }
 
   return async function handleLibrary(req, res, route, query) {
@@ -230,6 +306,11 @@ export function createLibraryHandler(connection, statePath = join(homedir(), '.d
         return
       }
 
+      const chatRoute = /^library\/([a-f0-9]{32})\/chat$/.exec(route)
+      if (chatRoute) {
+        await handleChat(req, res, chatRoute[1])
+        return
+      }
       const annotationsRoute = /^library\/([a-f0-9]{32})\/annotations(?:\/([a-f0-9-]+))?$/.exec(route)
       if (annotationsRoute) {
         await handleAnnotations(req, res, annotationsRoute[1], annotationsRoute[2])

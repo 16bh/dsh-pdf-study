@@ -70,7 +70,30 @@ window.__ModuleLoader__.load({
         const data = await response.json().catch(() => null)
         throw new Error(data?.error || '阅读台暂时无法访问。')
       }
+      if (options.stream) return response.body
       return options.pdf ? response.arrayBuffer() : response.json()
+    }
+
+    async function* readChatFrames(body) {
+      const reader = body.pipeThrough(new TextDecoderStream()).getReader()
+      let remainder = ''
+      try {
+        while (true) {
+          const { done, value } = await reader.read()
+          if (done) break
+          remainder += value
+          let newline
+          while ((newline = remainder.indexOf('\n')) !== -1) {
+            const line = remainder.slice(0, newline)
+            remainder = remainder.slice(newline + 1)
+            if (line) yield JSON.parse(line)
+          }
+        }
+        if (remainder.trim()) yield JSON.parse(remainder)
+      } finally {
+        await reader.cancel().catch(() => {})
+        reader.releaseLock()
+      }
     }
 
     function importFile(file, signal) {
@@ -490,7 +513,146 @@ window.__ModuleLoader__.load({
       return Math.min(lo + 1, pages.length)
     }
 
-    function Reader({ sessionId, openView, viewRequest, completeViewRequest, inputActions, entry, onQuote, onProgress }) {
+    function ReadingChat({ bookId, id, visible, quote, onConsumeQuote, onJump, onClose }) {
+      const [history, setHistory] = useState(null)
+      const [question, setQuestion] = useState('')
+      const [partial, setPartial] = useState(null)
+      const [error, setError] = useState('')
+      const [reload, setReload] = useState(0)
+      const request = useRef(null)
+      const delivered = useRef(null)
+      const input = useRef(null)
+      const log = useRef(null)
+      const atEnd = useRef(true)
+      const path = '/' + bookId + '/chat'
+      const latestSource = quote ?? history?.findLast(turn => turn.source)?.source
+      const latestModel = partial?.model ?? history?.at(-1)?.model
+
+      useEffect(() => {
+        const load = new AbortController()
+        void libraryRequest(path, { signal: load.signal }).then(result => {
+          if (!load.signal.aborted) setHistory(result.turns)
+        }).catch(reason => {
+          if (!load.signal.aborted) setError(reason.message)
+        })
+        return () => load.abort()
+      }, [path, reload])
+
+      useEffect(() => () => request.current?.abort(), [])
+
+      useEffect(() => {
+        if (visible) input.current?.focus({ preventScroll: true })
+      }, [visible, quote, Boolean(history)])
+
+      useLayoutEffect(() => {
+        const node = log.current
+        if (visible && node && atEnd.current) node.scrollTop = node.scrollHeight
+      }, [visible, history, partial])
+
+      async function sendQuestion(event) {
+        event.preventDefault()
+        const text = question.trim()
+        if (!text || !history || !latestSource || request.current) return
+        const repeat = delivered.current?.question === text && delivered.current.quote === quote
+        const id = repeat ? delivered.current.id : crypto.randomUUID()
+        delivered.current = { id, question: text, quote }
+        const controller = new AbortController()
+        request.current = controller
+        atEnd.current = true
+        setError('')
+        setPartial({ id, question: text, source: quote, answer: '' })
+        try {
+          const body = await libraryRequest(path, {
+            method: 'POST', data: { id, question: text, source: quote ?? undefined }, signal: controller.signal, stream: true,
+          })
+          for await (const event of readChatFrames(body)) {
+            if (event.type === 'error') throw new Error(event.message)
+            if (event.type === 'model') setPartial(current => ({ ...current, model: event.model }))
+            if (event.type === 'delta') setPartial(current => ({ ...current, answer: current.answer + event.text }))
+            if (event.type === 'done') {
+              const turn = event.turn
+              setHistory(current => [...current.filter(item => item.id !== turn.id), turn])
+              setQuestion('')
+              onConsumeQuote(quote)
+              delivered.current = null
+              return
+            }
+          }
+          throw new Error('回答连接中断，请重试。')
+        } catch (reason) {
+          setError(controller.signal.aborted ? '已停止回答。' : reason.message)
+        } finally {
+          request.current = null
+          setPartial(null)
+        }
+      }
+
+      const sourceButton = source => h('button', {
+        type: 'button', className: 'dsh-pdf-study-chat-page',
+        onClick: () => onJump(source.page), title: '跳到第 ' + source.page + ' 页',
+      }, '第 ' + source.page + ' 页')
+
+      return h('aside', {
+        id, hidden: !visible, className: 'dsh-pdf-study-notes dsh-pdf-study-chat',
+        'aria-labelledby': id + '-title',
+        onKeyDown: event => {
+          if (event.key === 'Escape') {
+            event.stopPropagation()
+            onClose()
+          }
+        },
+      },
+        h('header', { className: 'dsh-pdf-study-notes-head' },
+          h('h2', { id: id + '-title' }, '读书问答'),
+          latestModel && h('span', { className: 'dsh-pdf-study-chat-model', title: latestModel }, latestModel),
+          h('button', { type: 'button', 'aria-label': '关闭问答面板', onClick: onClose },
+            studyIcon('m6 6 12 12M18 6 6 18')),
+        ),
+        h('div', {
+          className: 'dsh-pdf-study-chat-log', ref: log, role: 'log', 'aria-live': 'off', 'aria-label': '本书问答',
+          onScroll: event => {
+            const node = event.currentTarget
+            atEnd.current = node.scrollHeight - node.scrollTop - node.clientHeight < 30
+          },
+        },
+          !history && !error && h('p', { className: 'dsh-pdf-study-note-empty' }, '正在读取问答…'),
+          history?.length === 0 && !partial && h('p', { className: 'dsh-pdf-study-note-empty' },
+            quote ? '输入想弄懂的问题，之后可以继续追问。' : '选一段文字，或点「问本页」，开始提问。'),
+          [...(history ?? []), ...(partial ? [partial] : [])].map(turn => h('div', { className: 'dsh-pdf-study-chat-turn', key: turn.id },
+            h('div', { className: 'dsh-pdf-study-chat-question' },
+              turn.source && sourceButton(turn.source), h('div', null, turn.question)),
+            h('div', { className: 'dsh-pdf-study-chat-answer' }, turn.answer || '等待模型回答…'),
+          )),
+        ),
+        h('form', { className: 'dsh-pdf-study-chat-compose', onSubmit: sendQuestion },
+          latestSource && h('div', { className: 'dsh-pdf-study-chat-reference' },
+            sourceButton(latestSource), h('span', { title: latestSource.text }, latestSource.text)),
+          error && h('div', { className: 'dsh-pdf-study-note-error', role: 'status' },
+            error,
+            !history && h('button', { type: 'button', onClick: () => { setError(''); setReload(value => value + 1) } }, '重试')),
+          h('textarea', {
+            ref: input, 'aria-label': '阅读问题', rows: 2, maxLength: 2000,
+            value: question, readOnly: Boolean(partial), disabled: !history || !latestSource,
+            placeholder: history?.length ? '继续追问…' : '想问什么？',
+            onChange: event => setQuestion(event.target.value),
+            onKeyDown: event => {
+              if (event.key === 'Enter' && (event.metaKey || event.ctrlKey) && !event.nativeEvent.isComposing) {
+                event.preventDefault()
+                event.currentTarget.form.requestSubmit()
+              }
+            },
+          }),
+          h('div', { className: 'dsh-pdf-study-chat-send' },
+            partial ? h('button', { type: 'button', onClick: () => request.current?.abort() }, '停止回答')
+              : h('button', {
+                type: 'submit', className: 'dsh-pdf-study-note-save',
+                disabled: !history || !latestSource || !question.trim(),
+              }, '发送')),
+        ),
+      )
+    }
+
+    function Reader({ sessionId, openView, viewRequest, completeViewRequest, inputActions, entry, onProgress }) {
       const storedBook = readers.get(sessionId)
       const existing = !entry || storedBook?.id === entry.id ? storedBook : undefined
       const [book, setBook] = useState(existing)
@@ -507,6 +669,10 @@ window.__ModuleLoader__.load({
       const [annotationState, setAnnotationState] = useState(null)
       const [annotationReload, setAnnotationReload] = useState(0)
       const [notesOpen, setNotesOpen] = useState(false)
+      const [chatMounted, setChatMounted] = useState(false)
+      const [chatOpen, setChatOpen] = useState(false)
+      const [chatQuote, setChatQuote] = useState(null)
+      const chatId = useId()
       const [noteFilter, setNoteFilter] = useState('all')
       const [activeNote, setActiveNote] = useState(null)
       const [noteDraft, setNoteDraft] = useState(null)
@@ -530,6 +696,7 @@ window.__ModuleLoader__.load({
       const container = useRef(null)
       const selectionToolbar = useRef(null)
       const notesToggle = useRef(null)
+      const chatToggle = useRef(null)
       const writing = useRef(false)
       const surface = useRef(null)
       const openRequest = useRef(null)
@@ -718,6 +885,7 @@ window.__ModuleLoader__.load({
       }, [book?.id, annotationReload])
 
       const openAnnotation = useCallback(item => {
+        setChatOpen(false)
         setActiveNote(item.id)
         setNoteFilter('all')
         setNotesOpen(true)
@@ -744,7 +912,19 @@ window.__ModuleLoader__.load({
         notesToggle.current?.focus({ preventScroll: true })
       }
 
+      function openChat() {
+        setNotesOpen(false)
+        setChatMounted(true)
+        setChatOpen(true)
+      }
+
+      function closeChat() {
+        setChatOpen(false)
+        chatToggle.current?.focus({ preventScroll: true })
+      }
+
       function editAnnotation(item, original = null) {
+        setChatOpen(false)
         window.getSelection()?.removeAllRanges()
         setSelection(null)
         setNoteError('')
@@ -883,11 +1063,13 @@ window.__ModuleLoader__.load({
           }
           controller.signal.throwIfAborted()
           if (!content) throw new Error('这一页没有可引用的文字。扫描件需先做 OCR。')
-          const quote = quoteFor(book.id, bookName, sourcePage, content, content.length > maxQuoteLength)
           window.getSelection()?.removeAllRanges()
           setSelection(null)
-          if (onQuote) await onQuote(book.record, quote)
-          else {
+          if (entry) {
+            setChatQuote({ page: sourcePage, text: content.trim().slice(0, maxQuoteLength) })
+            openChat()
+          } else {
+            const quote = quoteFor(book.id, bookName, sourcePage, content, content.length > maxQuoteLength)
             if (!inputActions.insertQuote(quote)) throw new Error('当前输入框正在处理消息，请稍后重试。')
             openView('chat', '')
           }
@@ -926,10 +1108,18 @@ window.__ModuleLoader__.load({
           h('span', null, '/ ' + book.pages),
           button('›', () => go(book.page + 1), { disabled: page === book.pages || opening, 'aria-label': '下一页' }),
           button('问本页', () => void ask(null), { disabled: askDisabled }),
+          entry && h('button', {
+            type: 'button', ref: chatToggle, className: 'dsh-pdf-study-notes-toggle',
+            'aria-expanded': chatOpen, 'aria-controls': chatMounted ? chatId : undefined,
+            onClick: () => chatOpen ? closeChat() : openChat(),
+          }, '问答'),
           h('button', {
             type: 'button', className: 'dsh-pdf-study-notes-toggle', ref: notesToggle,
             'aria-expanded': notesOpen, 'aria-controls': notesOpen ? drawerId : undefined,
-            onClick: () => notesOpen ? closeNotes() : setNotesOpen(true),
+            onClick: () => {
+              if (notesOpen) closeNotes()
+              else { setChatOpen(false); setNotesOpen(true) }
+            },
           }, studyIcon(noteIconPath), '批注', annotations.length > 0 && h('span', null, annotations.length)),
           h(Menu, {
             open: backgroundMenuOpen,
@@ -993,6 +1183,11 @@ window.__ModuleLoader__.load({
             onNote: () => canMark ? editAnnotation(selection) : setStatus('请缩短选区后再写批注。'),
             onAsk: () => void ask(selection),
           }),
+          chatMounted && h(ReadingChat, {
+            bookId: book.id, id: chatId, visible: chatOpen, quote: chatQuote,
+            onConsumeQuote: sent => setChatQuote(current => current === sent ? null : current),
+            onJump: go, onClose: closeChat,
+          }),
           notesOpen && h(AnnotationDrawer, {
             drawerId, items: annotations, filter: noteFilter, activeId: activeNote, draft: noteDraft,
             pending: writingNote, loading: !annotationDoc, error: noteError,
@@ -1007,33 +1202,7 @@ window.__ModuleLoader__.load({
     }
 
 
-    async function prepareBookQuestion(scope, book, quote) {
-      const { sessions, workspaces, uiWorkspace, conversation } = scope
-      let sessionId = book.sessionId
-      if (sessionId && !sessions.list.getSnapshot().ids.includes(sessionId)) {
-        await sessions.refresh()
-        const state = sessions.list.getSnapshot()
-        if (state.phase !== 'ready') throw new Error('会话列表尚未就绪，请重试。')
-        if (!state.ids.includes(sessionId)) sessionId = null
-      }
-      if (!sessionId || workspaces.list.getSnapshot().archivedSessionIds.includes(sessionId)) {
-        const workspace = await workspaces.initializeDefault()
-        sessionId = await sessions.create({ workspaceId: workspace.workspaceId })
-        await libraryRequest('/' + book.id + '/session', { method: 'PUT', data: { sessionId } })
-        book.sessionId = sessionId
-      }
-      const draft = quote.split('\n').map(line => '> ' + line).join('\n') + '\n\n'
-      await sessions.using(sessionId, { source: viewId }, async reference => {
-        const session = await reference.ready
-        const outcome = conversation.input.requestDraftInitialization(session, {
-          prompt: draft, whenDraftExists: 'append',
-        })
-        if (outcome !== 'applied') throw new Error('会话输入框暂时无法加入引用，请重试。')
-        uiWorkspace.openSession(sessionId)
-      })
-    }
-
-    function Library({ scope }) {
+    function Library() {
       const [state, setState] = useState(null)
       const [selection, setSelection] = useState(readingSelection)
       const [directoryDraft, setDirectoryDraft] = useState(null)
@@ -1233,7 +1402,6 @@ window.__ModuleLoader__.load({
                 key: current.id,
                 sessionId: panelId,
                 entry: current,
-                onQuote: (book, quote) => prepareBookQuestion(scope, book, quote),
                 onProgress: record => updateRecord(record, true),
               })
             : h('div', { className: 'dsh-pdf-library-empty' },
@@ -1244,12 +1412,12 @@ window.__ModuleLoader__.load({
 
 
     return {
-      inject: ['slots', 'layout', 'sessions', 'workspaces', 'uiWorkspace', 'conversation'],
+      inject: ['slots', 'layout'],
       apply(ctx) {
         ctx.effect(() => {
           const style = document.createElement('link')
           style.rel = 'stylesheet'
-          style.href = new URL('reader.css?v=11', assets).href
+          style.href = new URL('reader.css?v=12', assets).href
           document.head.append(style)
           const followCitation = event => openCitation(event, ctx.layout)
           const persist = () => { for (const book of readers.values()) flushProgress(book) }
@@ -1267,7 +1435,7 @@ window.__ModuleLoader__.load({
         ctx.effect(() => ctx.slots.inject('main', () => {
           const disposePanel = ctx.slots.register({
             key: panelId, name: 'main',
-          }, () => h(Library, { scope: ctx }))
+          }, () => h(Library))
           const disposeLink = ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({
             name: 'sidebar.panellist', id: panelId, order: 14, label: '阅读台',
           }, ({ size = 16 }) => h('span', { 'aria-hidden': true, style: { fontSize: size } }, '▤')))

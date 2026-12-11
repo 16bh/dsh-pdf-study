@@ -391,6 +391,82 @@ body[data-dsh-maid-atelier][data-ds-dark-theme] .dsh-pdf-study-notes {
     box-shadow: var(--dsw-shadow-lv2);
   }
 }
+.dsh-pdf-study-chat[hidden] { display: none; }
+.dsh-pdf-study-chat-model {
+  margin-inline-start: auto;
+  padding-inline: 8px;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  color: var(--dsw-alias-label-secondary);
+  font-size: 11px;
+}
+.dsh-pdf-study-chat-log {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  padding: 12px 14px;
+}
+.dsh-pdf-study-chat-turn + .dsh-pdf-study-chat-turn { margin-top: 16px; }
+.dsh-pdf-study-chat-question,
+.dsh-pdf-study-chat-answer {
+  line-height: 1.65;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.dsh-pdf-study-chat-question {
+  margin-inline-start: 18px;
+  padding: 9px 11px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: 10px 10px 3px 10px;
+  background: var(--dsw-alias-bg-layer-2);
+}
+.dsh-pdf-study-chat-answer { padding: 9px 2px 1px; }
+.dsh-pdf-study .dsh-pdf-study-chat-page {
+  padding: 1px 6px;
+  background: transparent;
+  border-color: var(--dsw-alias-border-l3);
+  color: var(--dsw-alias-state-warn-label);
+  font-size: 11px;
+}
+.dsh-pdf-study-chat-question .dsh-pdf-study-chat-page { margin-bottom: 5px; }
+.dsh-pdf-study-chat-compose {
+  display: grid;
+  gap: 7px;
+  padding: 10px 13px 12px;
+  border-top: 1px solid var(--dsw-alias-border-l2);
+}
+.dsh-pdf-study-chat-reference {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  color: var(--dsw-alias-label-secondary);
+  font-size: 12px;
+}
+.dsh-pdf-study-chat-reference span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.dsh-pdf-study-chat-compose textarea {
+  box-sizing: border-box;
+  width: 100%;
+  padding: 8px 9px;
+  resize: vertical;
+  min-height: 52px;
+  max-height: 180px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: 7px;
+  background: var(--dsw-specific-input-major);
+  color: inherit;
+  font: inherit;
+}
+.dsh-pdf-study-chat-compose textarea:focus-visible { outline: 2px solid var(--dsw-alias-brand-primary); }
+.dsh-pdf-study-chat-send { display: flex; justify-content: flex-end; }
+.dsh-pdf-study-chat-compose .dsh-pdf-study-note-error { margin: 0; }
 .dsh-pdf-library {
   display: flex;
   flex: 1 1 0;
