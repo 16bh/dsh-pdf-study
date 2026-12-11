@@ -163,7 +163,7 @@ export function createLibraryHandler(connection, statePath = join(homedir(), '.d
         return
       }
 
-      const [, id, operation] = /^library\/([a-f0-9]{32})\/(pdf|progress|session)$/.exec(route) || []
+      const [, id, operation] = /^library\/([a-f0-9]{32})\/(pdf|progress|session|name)$/.exec(route) || []
       if (operation === 'pdf' && req.method === 'GET') {
         const book = record(await readState(), id)
         const handle = await open(book.file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0))
@@ -191,6 +191,14 @@ export function createLibraryHandler(connection, statePath = join(homedir(), '.d
           Object.assign(book, { page, pages, offset, progressAt: at, updatedAt: Date.now() })
         })
         json(res, 200, { ok: true })
+        return
+      }
+      if (operation === 'name' && req.method === 'PUT') {
+        const payload = await readJson(req)
+        const name = typeof payload.name === 'string' ? payload.name.trim() : ''
+        if (!name || name.length > 180 || /[\x00-\x1f\x7f]/.test(name)) fail(400, '请输入 1 到 180 字的书名。')
+        await update(state => { record(state, id).name = name })
+        json(res, 200, { name })
         return
       }
       if (operation === 'session' && req.method === 'PUT') {
