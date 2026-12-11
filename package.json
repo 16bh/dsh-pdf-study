@@ -1,0 +1,38 @@
+{
+  "name": "dsh-pdf-study",
+  "version": "0.1.0",
+  "description": "在 DeepSeek Harness 主会话阅读 PDF，借助侧边对话学习",
+  "type": "module",
+  "private": true,
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js"
+  },
+  "engines": {
+    "dsh": ">=0.2.2-rc.5 <0.3.0-0"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "reader.css",
+    "cordis.patch.yml",
+    "README.md"
+  ],
+  "dependencies": {
+    "pdfjs-dist": "6.3.289"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-conversation",
+        "@deepseek-ai/dsh-client-ui-sidebar-right",
+        "dsh-better-sidebar"
+      ]
+    }
+  }
+}

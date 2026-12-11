@@ -1,0 +1,125 @@
+.dsh-pdf-study {
+  display: flex;
+  flex: 1 1 0;
+  min-width: 0;
+  min-height: 0;
+  flex-direction: column;
+  background: var(--dsw-alias-bg-base);
+  color: var(--dsw-alias-label-primary);
+}
+[data-conversation-scroll]:has(.dsh-pdf-study) {
+  overflow: hidden;
+  scrollbar-gutter: auto;
+}
+[data-conversation-scroll]:has(.dsh-pdf-study) > [data-slot="conversation.session"],
+[data-conversation-scroll]:has(.dsh-pdf-study) > [data-slot="conversation.session"] > div {
+  flex: 1 1 0;
+  min-height: 0;
+}
+[data-conversation-scroll]:has(.dsh-pdf-study) > [data-composer-seat] {
+  display: none;
+}
+.dsh-pdf-study-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  padding: 8px 14px;
+  border-bottom: 1px solid var(--dsw-alias-border-l2);
+  background: var(--dsw-alias-bg-base);
+  font-size: 13px;
+}
+.dsh-pdf-study-name {
+  margin-inline-end: auto;
+  min-width: 2em;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.dsh-pdf-study button {
+  border: 1px solid transparent;
+  border-radius: 6px;
+  padding: 5px 8px;
+  background: var(--dsw-alias-button-tool-bar-fill);
+  color: inherit;
+  font: inherit;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.dsh-pdf-study button:hover:not(:disabled) {
+  background: var(--dsw-alias-button-tool-bar-hover);
+}
+.dsh-pdf-study button:disabled { opacity: .45; cursor: default; }
+.dsh-pdf-study button:focus-visible,
+.dsh-pdf-study input:focus-visible { outline: 2px solid var(--dsw-alias-brand-primary); }
+.dsh-pdf-study input[type="text"] {
+  width: 3em;
+  padding: 4px 1px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: 5px;
+  background: var(--dsw-alias-bg-base);
+  color: inherit;
+  text-align: center;
+  font: inherit;
+}
+.dsh-pdf-study-empty {
+  display: grid;
+  flex: 1;
+  place-content: center;
+  justify-items: center;
+  gap: 12px;
+  padding: 18px;
+  text-align: center;
+  color: var(--dsw-alias-label-secondary);
+}
+.dsh-pdf-study-status {
+  padding: 4px 14px;
+  font-size: 12px;
+  color: var(--dsw-alias-label-secondary);
+  background: var(--dsw-alias-bg-base);
+}
+.dsh-pdf-study-surface {
+  flex: 1 1 0;
+  min-height: 0;
+  overflow: auto;
+  scrollbar-gutter: stable;
+  padding: 16px 12px 25px;
+  background: var(--dsw-alias-bg-document-preview);
+}
+.dsh-pdf-study-page {
+  position: relative;
+  margin-inline: auto;
+  background: white;
+}
+.dsh-pdf-study-page canvas { display: block; }
+.dsh-pdf-study-page .textLayer {
+  position: absolute;
+  text-align: initial;
+  inset: 0;
+  overflow: clip;
+  opacity: 1;
+  line-height: 1;
+  text-size-adjust: none;
+  forced-color-adjust: none;
+  transform-origin: 0 0;
+  caret-color: transparent;
+  --min-font-size: 1;
+  --text-scale-factor: calc(var(--total-scale-factor) * var(--min-font-size));
+  --min-font-size-inv: calc(1 / var(--min-font-size));
+}
+.dsh-pdf-study-page .textLayer :is(span, br) {
+  color: transparent;
+  position: absolute;
+  white-space: pre;
+  cursor: text;
+  transform-origin: 0 0;
+}
+.dsh-pdf-study-page .textLayer > :not(.markedContent),
+.dsh-pdf-study-page .textLayer .markedContent span:not(.markedContent) {
+  font-size: calc(var(--text-scale-factor) * var(--font-height));
+  transform: rotate(var(--rotate, 0deg)) scaleX(var(--scale-x, 1)) scale(var(--min-font-size-inv));
+}
+.dsh-pdf-study-page .textLayer .markedContent { display: contents; }
+.dsh-pdf-study-page .textLayer ::selection { background: var(--dsw-alias-bg-document-selection); }
+.dsh-pdf-study-page .textLayer span[role="img"] { user-select: none; cursor: default; }
+.dsh-pdf-study-cite { color: var(--dsw-alias-brand-text); text-decoration: underline; cursor: pointer; }
