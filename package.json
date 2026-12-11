@@ -3,7 +3,24 @@
   "version": "0.1.0",
   "description": "在 DeepSeek Harness 阅读和管理本地 PDF",
   "type": "module",
-  "private": true,
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "deepseek-harness",
+    "pdf",
+    "reader",
+    "annotation"
+  ],
+  "license": "MIT",
+  "author": "16bh",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/16bh/dsh-pdf-study.git"
+  },
+  "homepage": "https://github.com/16bh/dsh-pdf-study#readme",
+  "bugs": {
+    "url": "https://github.com/16bh/dsh-pdf-study/issues"
+  },
   "exports": {
     ".": "./index.js",
     "./client": "./client.js"
@@ -17,7 +34,8 @@
     "client.js",
     "reader.css",
     "cordis.patch.yml",
-    "README.md"
+    "README.md",
+    "LICENSE"
   ],
   "dependencies": {
     "pdfjs-dist": "6.3.289"

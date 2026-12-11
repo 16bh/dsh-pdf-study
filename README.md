@@ -8,4 +8,18 @@
 
 在阅读台，划词点「问这段」或点「问本页」，会在原处打开「读书问答」并带入原文。点「发送」后使用 DSH 默认模型，回答流式显示，可基于同一本书的上下文继续追问。问答历史按书保存在本机，顶部「问答」可随时打开。已有主会话中的「PDF 阅读」页签仍可把选文加入该会话。扫描件需先做 OCR 才能引用文字。
 
+## 安装
+
+```bash
+# 跟随最新发布
+dsh plugin --profile desktop add https://github.com/16bh/dsh-pdf-study/releases/latest/download/dsh-pdf-study.tgz
+
+# 锁定具体版本
+dsh plugin --profile desktop add https://github.com/16bh/dsh-pdf-study/releases/download/v0.1.0/dsh-pdf-study.tgz
+```
+
+安装后启用插件并重启桌面端。
+
+## 本地开发
+
 宿主为 DSH Desktop 0.2.2-rc.5。本地链接安装前，在插件目录运行 `npm ci --ignore-scripts`，再执行 `dsh plugin --profile desktop add link:插件的绝对路径`。启用插件并重启桌面端。
