@@ -4,6 +4,9 @@ window.__ModuleLoader__.load({
     const React = require('react')
     const { createElement: h, memo, useEffect, useLayoutEffect, useRef, useState } = React
     const viewId = 'dsh-pdf-study'
+    const panelId = 'dsh-pdf-study-library'
+    let readingSelection = null
+    let citationTarget = null
     const assets = new URL('/dsh-pdf-study/', window.location.origin)
     const readers = new Map()
     const pending = new Set()
@@ -32,6 +35,56 @@ window.__ModuleLoader__.load({
       return engine
     }
 
+    async function libraryRequest(route = '', options = {}) {
+      const headers = { 'x-dsh-pdf-study': '1' }
+      let body
+      if (options.file) {
+        headers['content-type'] = 'application/pdf'
+        body = options.file
+      } else if (options.data) {
+        headers['content-type'] = 'application/json'
+        body = JSON.stringify(options.data)
+      }
+      const response = await fetch(new URL('library' + route, assets), {
+        method: options.method,
+        headers,
+        body,
+        signal: options.signal,
+        keepalive: options.keepalive,
+        cache: 'no-store',
+      })
+      if (!response.ok) {
+        const data = await response.json().catch(() => null)
+        throw new Error(data?.error || '阅读台暂时无法访问。')
+      }
+      return options.pdf ? response.arrayBuffer() : response.json()
+    }
+
+    function importFile(file, signal) {
+      return libraryRequest('/import?name=' + encodeURIComponent(file.name), { method: 'POST', file, signal })
+    }
+
+    function flushProgress(book) {
+      if (!book?.progressTimer) return
+      clearTimeout(book.progressTimer)
+      book.progressTimer = null
+      const data = {
+        page: book.page, pages: book.pages, offset: book.pageOffset, at: book.progressAt,
+      }
+      void libraryRequest('/' + book.id + '/progress', { method: 'PUT', data, keepalive: true }).catch(error => {
+        book.reportProgressError?.(error.message)
+      })
+    }
+
+    function updateProgress(book) {
+      book.progressAt = Math.max(Date.now(), book.progressAt + 1)
+      Object.assign(book.record, {
+        page: book.page, pages: book.pages, offset: book.pageOffset, progressAt: book.progressAt, updatedAt: Date.now(),
+      })
+      clearTimeout(book.progressTimer)
+      book.progressTimer = setTimeout(() => flushProgress(book), 300)
+    }
+
     function pageText(book, page) {
       const cached = book.text.get(page)
       if (cached) return cached
@@ -45,6 +98,7 @@ window.__ModuleLoader__.load({
     }
 
     function closeBook(book) {
+      flushProgress(book)
       if (book?.task) void book.task.destroy().catch(() => {})
     }
 
@@ -60,25 +114,27 @@ window.__ModuleLoader__.load({
       }
     }
 
-    function openCitation(event) {
+    function openCitation(event, layout) {
       const link = event.target.closest?.('a[href]')
       const href = link?.getAttribute('href')
       if (!href?.startsWith(citationOrigin)) return
-      const reference = /^([a-f0-9]{12})\/(\d{1,6})$/.exec(href.slice(citationOrigin.length))
+      const reference = /^([a-f0-9]{32}|[a-f0-9]{12})\/(\d{1,6})$/.exec(href.slice(citationOrigin.length))
       if (!reference) return
       const source = link.closest('[data-conversation-session]')
-      const book = readers.get(source?.dataset.conversationSession)
-      if (!book) {
-        if (!source) return
-        event.preventDefault()
-        event.stopImmediatePropagation()
-        return
-      }
+      if (!source) return
       event.preventDefault()
       event.stopImmediatePropagation()
       const [, id, value] = reference
       const number = Number(value)
-      if (book.id !== id || number < 1 || number > book.pages) return
+      if (number < 1) return
+      const book = readers.get(source.dataset.conversationSession)
+      if (id.length === 32 && book?.id !== id) {
+        readingSelection = id
+        citationTarget = { id, page: number }
+        layout.selectPanel(panelId)
+        return
+      }
+      if (!book || book.id !== id || number > book.pages) return
       book.page = number
       book.pageOffset = 0
       book.openView?.(viewId, id + ':' + number)
@@ -204,9 +260,11 @@ window.__ModuleLoader__.load({
       return Math.min(lo + 1, pages.length)
     }
 
-    function Reader({ sessionId, openView, viewRequest, completeViewRequest, inputActions }) {
-      const [book, setBook] = useState(() => readers.get(sessionId))
-      const [page, setPage] = useState(() => readers.get(sessionId)?.page ?? 1)
+    function Reader({ sessionId, openView, viewRequest, completeViewRequest, inputActions, entry, onQuote, onProgress }) {
+      const storedBook = readers.get(sessionId)
+      const existing = !entry || storedBook?.id === entry.id ? storedBook : undefined
+      const [book, setBook] = useState(existing)
+      const [page, setPage] = useState(existing?.page ?? 1)
       const [pageField, setPageField] = useState(null)
       const [selection, setSelection] = useState(null)
       const [status, setStatus] = useState('')
@@ -235,7 +293,7 @@ window.__ModuleLoader__.load({
         }
       }
 
-      function go(target, offset = 0) {
+      function go(target, offset = 0, save = true) {
         setPageField(null)
         if (!book || !Number.isInteger(target) || target < 1 || target > book.pages) return
         const node = surface.current
@@ -246,6 +304,10 @@ window.__ModuleLoader__.load({
         }
         book.pageOffset = offset
         showPage(target)
+        if (save) {
+          updateProgress(book)
+          onProgress?.(book.record)
+        }
         setSelection(null)
         setStatus('')
       }
@@ -260,8 +322,11 @@ window.__ModuleLoader__.load({
           if (surface.current !== node || !node.children.length) return
           const number = visiblePage(node)
           const box = node.children[number - 1]
+          const changed = number !== book.page
           book.pageOffset = (node.scrollTop - box.offsetTop + 16) / Math.max(1, box.offsetHeight)
           showPage(number)
+          updateProgress(book)
+          if (changed) onProgress?.(book.record)
         })
       }
 
@@ -313,12 +378,21 @@ window.__ModuleLoader__.load({
       useLayoutEffect(() => {
         if (!book || !width || restoredBook.current === book) return
         restoredBook.current = book
-        go(book.page, book.pageOffset)
+        if (entry && citationTarget?.id === book.id) {
+          const target = citationTarget.page
+          citationTarget = null
+          go(Math.min(target, book.pages))
+        } else go(book.page, book.pageOffset, false)
       }, [book, width])
 
       useEffect(() => {
         if (!book) return
         book.openView = openView
+        book.reportProgressError = setStatus
+        return () => {
+          delete book.reportProgressError
+          flushProgress(book)
+        }
       }, [book, openView])
 
       useEffect(() => {
@@ -350,8 +424,8 @@ window.__ModuleLoader__.load({
         return () => document.removeEventListener('selectionchange', update)
       }, [book])
 
-      async function openFile(file) {
-        if (!file) return
+      async function openBook(source, isFile = false) {
+        if (!source) return
         openRequest.current?.abort()
         askRequest.current?.abort()
         const controller = new AbortController()
@@ -361,7 +435,11 @@ window.__ModuleLoader__.load({
         setStatus('正在打开 PDF…')
         let task
         try {
-          const [pdfjs, data] = await Promise.all([loadEngine(), file.arrayBuffer()])
+          const record = isFile ? await importFile(source, controller.signal) : source
+          const [pdfjs, data] = await Promise.all([
+            loadEngine(),
+            isFile ? source.arrayBuffer() : libraryRequest('/' + record.id + '/pdf', { pdf: true, signal: controller.signal }),
+          ])
           controller.signal.throwIfAborted()
           task = pdfjs.getDocument({
             data,
@@ -377,19 +455,23 @@ window.__ModuleLoader__.load({
           const first = await pdf.getPage(1)
           const viewport = first.getViewport({ scale: 1 })
           controller.signal.throwIfAborted()
-          const id = Array.from(crypto.getRandomValues(new Uint8Array(6)), byte => byte.toString(16).padStart(2, '0')).join('')
           const firstSize = { width: viewport.width, height: viewport.height }
+          const startPage = Math.max(1, Math.min(record.page, pdf.numPages))
           const next = {
-            pdfjs, task, doc: pdf, id, name: file.name, pages: pdf.numPages, page: 1, pageOffset: 0,
+            pdfjs, task, doc: pdf, id: record.id, name: record.name, pages: pdf.numPages,
+            page: startPage, pageOffset: startPage === record.page ? record.offset : 0,
+            progressAt: record.progressAt, record,
             firstSize, pageSizes: new Map([[1, firstSize]]), text: new Map(),
           }
           openRequest.current = null
           remember(sessionId, next)
           setBook(next)
           setSelection(null)
-          setPage(1)
+          setPage(startPage)
           setPageField(null)
           setStatus('')
+          updateProgress(next)
+          onProgress?.(next.record)
           requestAnimationFrame(() => surface.current?.focus({ preventScroll: true }))
         } catch (error) {
           if (!controller.signal.aborted) {
@@ -402,6 +484,10 @@ window.__ModuleLoader__.load({
           if (!controller.signal.aborted) setOpening(false)
         }
       }
+
+      useEffect(() => {
+        if (entry && entry.id !== existing?.id) void openBook(entry)
+      }, [entry?.id])
 
       async function ask(quoteSelection) {
         if (!book || asking || opening) return
@@ -421,10 +507,11 @@ window.__ModuleLoader__.load({
           controller.signal.throwIfAborted()
           if (!content) throw new Error('这一页没有可引用的文字。扫描件需先做 OCR。')
           const quote = quoteFor(book, sourcePage, content, content.length > maxQuoteLength)
-          if (!inputActions.insertQuote(quote)) throw new Error('当前输入框正在处理消息，请稍后重试。')
-          if (!controller.signal.aborted) {
-            window.getSelection()?.removeAllRanges()
-            setSelection(null)
+          window.getSelection()?.removeAllRanges()
+          setSelection(null)
+          if (onQuote) await onQuote(book.record, quote)
+          else {
+            if (!inputActions.insertQuote(quote)) throw new Error('当前输入框正在处理消息，请稍后重试。')
             openView('chat', '')
           }
         } catch (error) {
@@ -439,13 +526,13 @@ window.__ModuleLoader__.load({
         const input = event.currentTarget
         const file = input.files?.[0]
         input.value = ''
-        void openFile(file)
+        void openBook(file, true)
       }
 
       const button = (label, onClick, attrs = {}) => h('button', { type: 'button', onClick, ...attrs }, label)
       const colors = backgroundColors(preference)
       const askDisabled = opening || asking
-      const openButton = button(book ? '换文件' : '打开 PDF', () => fileInput.current?.click(), { disabled: opening })
+      const openButton = !entry && button(book ? '换文件' : '打开 PDF', () => fileInput.current?.click(), { disabled: opening })
       return h('section', { className: 'dsh-pdf-study', 'aria-label': 'PDF 阅读器', onKeyDown },
         h('input', { ref: fileInput, type: 'file', accept: 'application/pdf,.pdf', hidden: true, onChange: onFileChange }),
         book ? h('div', { className: 'dsh-pdf-study-bar' },
@@ -473,7 +560,8 @@ window.__ModuleLoader__.load({
           }),
         ) : h('div', { className: 'dsh-pdf-study-empty' },
           openButton,
-          h('span', null, '选一份本地 PDF，划词或按页提问。'),
+          !entry && h('span', null, '选一份本地 PDF，划词或按页提问。'),
+          entry && !opening && status && button('重试打开', () => void openBook(entry)),
         ),
         status && h('div', { className: 'dsh-pdf-study-status', role: 'status' }, status),
         book && h('div', {
@@ -495,23 +583,183 @@ window.__ModuleLoader__.load({
       )
     }
 
+
+    async function prepareBookQuestion(scope, book, quote) {
+      const { sessions, workspaces, uiWorkspace, conversation } = scope
+      let sessionId = book.sessionId
+      if (sessionId && !sessions.list.getSnapshot().ids.includes(sessionId)) {
+        await sessions.refresh()
+        const state = sessions.list.getSnapshot()
+        if (state.phase !== 'ready') throw new Error('会话列表尚未就绪，请重试。')
+        if (!state.ids.includes(sessionId)) sessionId = null
+      }
+      if (!sessionId || workspaces.list.getSnapshot().archivedSessionIds.includes(sessionId)) {
+        const workspace = await workspaces.initializeDefault()
+        sessionId = await sessions.create({ workspaceId: workspace.workspaceId })
+        await libraryRequest('/' + book.id + '/session', { method: 'PUT', data: { sessionId } })
+        book.sessionId = sessionId
+      }
+      const draft = quote.split('\n').map(line => '> ' + line).join('\n') + '\n\n'
+      await sessions.using(sessionId, { source: viewId }, async reference => {
+        const session = await reference.ready
+        const outcome = conversation.input.requestDraftInitialization(session, {
+          prompt: draft, whenDraftExists: 'append',
+        })
+        if (outcome !== 'applied') throw new Error('会话输入框暂时无法加入引用，请重试。')
+        uiWorkspace.openSession(sessionId)
+      })
+    }
+
+    function Library({ scope }) {
+      const [state, setState] = useState(null)
+      const [selection, setSelection] = useState(readingSelection)
+      const [directoryDraft, setDirectoryDraft] = useState(null)
+      const [busy, setBusy] = useState(false)
+      const [status, setStatus] = useState('')
+      const picker = useRef(null)
+
+      async function refresh(signal) {
+        setStatus('')
+        try {
+          const library = await libraryRequest('', { signal })
+          if (!signal?.aborted) setState(library)
+        } catch (error) {
+          if (!signal?.aborted) setStatus(error.message)
+        }
+      }
+
+      useEffect(() => {
+        const controller = new AbortController()
+        void refresh(controller.signal)
+        return () => controller.abort()
+      }, [])
+
+      function select(book) {
+        readingSelection = book.id
+        setSelection(book.id)
+      }
+
+      function updateRecord(record) {
+        setState(previous => {
+          if (!previous) return previous
+          return {
+            ...previous,
+            books: [record, ...previous.books.filter(book => book.id !== record.id)],
+          }
+        })
+      }
+
+      async function handleImport(event) {
+        const files = Array.from(event.currentTarget.files ?? [])
+        event.currentTarget.value = ''
+        if (!files.length) return
+        setBusy(true)
+        setStatus('')
+        try {
+          for (const file of files) {
+            const record = await importFile(file)
+            updateRecord(record)
+            select(record)
+          }
+        } catch (error) {
+          setStatus(error.message)
+        } finally {
+          setBusy(false)
+        }
+      }
+
+      async function saveDirectory(event) {
+        event.preventDefault()
+        setStatus('')
+        setBusy(true)
+        try {
+          const { directory } = await libraryRequest('/directory', { method: 'PUT', data: { directory: directoryDraft } })
+          setState(previous => ({ ...previous, directory }))
+          setDirectoryDraft(null)
+        } catch (error) {
+          setStatus(error.message)
+        } finally {
+          setBusy(false)
+        }
+      }
+
+      const current = state?.books.find(book => book.id === selection)
+      return h('section', { className: 'dsh-pdf-library', 'aria-label': '阅读台' },
+        h('header', { className: 'dsh-pdf-library-header' },
+          h('h1', null, '阅读台'),
+          h('button', { type: 'button', disabled: busy || !state, onClick: () => picker.current?.click() }, '导入 PDF'),
+          h('button', {
+            type: 'button', disabled: busy || !state, onClick: () => setDirectoryDraft(state.directory),
+          }, '保存目录'),
+          h('input', { ref: picker, type: 'file', accept: 'application/pdf,.pdf', multiple: true, hidden: true, onChange: handleImport }),
+        ),
+        directoryDraft !== null && h('form', { className: 'dsh-pdf-library-directory', onSubmit: saveDirectory },
+          h('label', null, 'PDF 保存目录', h('input', {
+            type: 'text', required: true, autoFocus: true, value: directoryDraft, disabled: busy,
+            onChange: event => setDirectoryDraft(event.target.value),
+          })),
+          h('button', { type: 'submit', disabled: busy }, '保存'),
+          h('button', { type: 'button', disabled: busy, onClick: () => setDirectoryDraft(null) }, '取消'),
+          h('small', null, '新导入的 PDF 将保存到此目录。'),
+        ),
+        status && h('p', { className: 'dsh-pdf-library-status', role: 'alert' },
+          status, !state && h('button', { type: 'button', onClick: () => void refresh() }, '重试')),
+        h('div', { className: 'dsh-pdf-library-body' },
+          h('nav', { className: 'dsh-pdf-library-books', 'aria-label': '阅读记录' },
+            state?.books.map(book => h('button', {
+              type: 'button',
+              key: book.id,
+              'aria-current': book.id === selection ? 'true' : undefined,
+              title: book.name,
+              onClick: () => select(book),
+            }, h('span', null, book.name), h('small', null, '第 ' + book.page + (book.pages ? ' / ' + book.pages + ' 页' : ' 页')))),
+            state && !state.books.length && h('p', null, '暂无阅读记录'),
+          ),
+          current
+            ? h(Reader, {
+                key: current.id,
+                sessionId: panelId,
+                entry: current,
+                onQuote: (book, quote) => prepareBookQuestion(scope, book, quote),
+                onProgress: updateRecord,
+              })
+            : h('div', { className: 'dsh-pdf-library-empty' },
+                state ? (state.books.length ? '选择一条阅读记录继续阅读。' : '导入本地 PDF 开始阅读。') : '正在读取书目…'),
+        ),
+      )
+    }
+
+
     return {
-      inject: ['slots'],
+      inject: ['slots', 'layout', 'sessions', 'workspaces', 'uiWorkspace', 'conversation'],
       apply(ctx) {
         ctx.effect(() => {
           const style = document.createElement('link')
           style.rel = 'stylesheet'
-          style.href = new URL('reader.css?v=5', assets).href
+          style.href = new URL('reader.css?v=6', assets).href
           document.head.append(style)
-          document.addEventListener('click', openCitation, true)
+          const followCitation = event => openCitation(event, ctx.layout)
+          const persist = () => { for (const book of readers.values()) flushProgress(book) }
+          document.addEventListener('click', followCitation, true)
+          window.addEventListener('pagehide', persist)
           return () => {
-            document.removeEventListener('click', openCitation, true)
+            document.removeEventListener('click', followCitation, true)
+            window.removeEventListener('pagehide', persist)
             style.remove()
             for (const controller of pending) controller.abort()
             for (const book of readers.values()) closeBook(book)
             readers.clear()
           }
         })
+        ctx.effect(() => ctx.slots.inject('main', () => {
+          const disposePanel = ctx.slots.register({
+            key: panelId, name: 'main',
+          }, () => h(Library, { scope: ctx }))
+          const disposeLink = ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({
+            name: 'sidebar.panellist', id: panelId, order: 14, label: '阅读台',
+          }, ({ size = 16 }) => h('span', { 'aria-hidden': true, style: { fontSize: size } }, '▤')))
+          return () => { disposeLink(); disposePanel() }
+        }))
         ctx.effect(() => ctx.slots.inject('conversation.view', () => ctx.slots.register({
           name: 'conversation.view',
           id: viewId,

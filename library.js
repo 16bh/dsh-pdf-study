@@ -1,0 +1,210 @@
+import { createHash, randomUUID } from 'node:crypto'
+import { constants, createWriteStream } from 'node:fs'
+import { access, link, mkdir, open, readFile, realpath, rename, stat, unlink, writeFile } from 'node:fs/promises'
+import { homedir } from 'node:os'
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
+import { Transform } from 'node:stream'
+import { pipeline } from 'node:stream/promises'
+
+const idPattern = /^[a-f0-9]{32}$/
+const defaultDirectory = join(homedir(), 'Documents', 'deepseek-harness', 'PDF')
+
+function fail(status, message) {
+  throw Object.assign(new Error(message), { status })
+}
+
+function json(res, status, data) {
+  res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
+  res.end(JSON.stringify(data))
+}
+
+async function readJson(req) {
+  if (!req.headers['content-type']?.startsWith('application/json')) fail(415, '请求格式不正确。')
+  const chunks = []
+  let size = 0
+  for await (const chunk of req) {
+    size += chunk.length
+    if (size > 16384) fail(413, '请求内容太长。')
+    chunks.push(chunk)
+  }
+  let payload
+  try { payload = JSON.parse(Buffer.concat(chunks).toString('utf8')) }
+  catch { fail(400, '请求格式不正确。') }
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) fail(400, '请求格式不正确。')
+  return payload
+}
+
+function documentName(value) {
+  const name = basename((value || '').replaceAll('\\', '/')).replace(/[\x00-\x1f\x7f]/g, '').trim()
+  if (!name.toLowerCase().endsWith('.pdf')) fail(400, '请选择 PDF 文件。')
+  return name.slice(0, -4).slice(0, 150) + '.pdf'
+}
+
+async function saveUpload(req, directory, name) {
+  await mkdir(directory, { recursive: true })
+  const temporary = join(directory, '.' + randomUUID() + '.pdf.part')
+  const hash = createHash('sha256')
+  let header = Buffer.alloc(0)
+  const inspect = new Transform({
+    transform(chunk, _encoding, next) {
+      hash.update(chunk)
+      if (header.length < 1024) header = Buffer.concat([header, chunk.subarray(0, 1024 - header.length)])
+      next(null, chunk)
+    },
+  })
+  try {
+    await pipeline(req, inspect, createWriteStream(temporary, { flags: 'wx', mode: 0o600 }))
+    if (!header.includes('%PDF-')) fail(400, '该文件没有有效的 PDF 文件头。')
+    const id = hash.digest('hex').slice(0, 32)
+    const stem = Array.from(name.slice(0, -4).replace(/[:*?"<>|]/g, '_')).slice(0, 44).join('') || 'PDF'
+    return { id, temporary, file: join(directory, stem + '-' + id + '.pdf') }
+  } catch (error) {
+    await unlink(temporary).catch(() => {})
+    throw error
+  }
+}
+
+export function createLibraryHandler(connection, statePath = join(homedir(), '.dsh', 'dsh-pdf-study', 'library.json')) {
+  let tail = Promise.resolve()
+
+  async function readState() {
+    try { return JSON.parse(await readFile(statePath, 'utf8')) }
+    catch (error) {
+      if (error.code !== 'ENOENT') throw error
+      return { directory: defaultDirectory, books: [] }
+    }
+  }
+
+  function update(action) {
+    const result = tail.then(async () => {
+      const state = await readState()
+      const value = await action(state)
+      await mkdir(dirname(statePath), { recursive: true, mode: 0o700 })
+      const temporary = statePath + '.' + randomUUID() + '.tmp'
+      try {
+        await writeFile(temporary, JSON.stringify(state, null, 2) + '\n', { flag: 'wx', mode: 0o600 })
+        await rename(temporary, statePath)
+      } finally {
+        await unlink(temporary).catch(() => {})
+      }
+      return value
+    })
+    tail = result.catch(() => {})
+    return result
+  }
+
+  function record(state, id) {
+    const book = idPattern.test(id) && state.books.find(value => value.id === id)
+    if (!book) fail(404, '找不到这条阅读记录。')
+    return book
+  }
+
+  return async function handleLibrary(req, res, route, query) {
+    const admission = connection.admit(req)
+    if (admission.peer?.principal.kind !== 'owner' || req.headers['x-dsh-pdf-study'] !== '1') {
+      json(res, 403, { error: '请在已登录的本机 DSH 中使用阅读台。' })
+      return
+    }
+
+    try {
+      if (route === 'library' && req.method === 'GET') {
+        const state = await readState()
+        json(res, 200, { ...state, books: state.books.toSorted((a, b) => b.updatedAt - a.updatedAt) })
+        return
+      }
+      if (route === 'library/directory' && req.method === 'PUT') {
+        const { directory } = await readJson(req)
+        if (typeof directory !== 'string' || directory.includes('\0')) fail(400, '请输入本机 PDF 保存目录。')
+        const value = directory.trim()
+        const expanded = value.startsWith('~/') ? join(homedir(), value.slice(2)) : value
+        if (!isAbsolute(expanded)) fail(400, '请输入绝对路径或以 ~/ 开头的路径。')
+        await mkdir(resolve(expanded), { recursive: true })
+        const path = await realpath(expanded)
+        await access(path, constants.W_OK | constants.X_OK)
+        const saved = await update(state => {
+          state.directory = path
+          return path
+        })
+        json(res, 200, { directory: saved })
+        return
+      }
+      if (route === 'library/import' && req.method === 'POST') {
+        if (req.headers['content-type'] !== 'application/pdf') fail(415, '请选择 PDF 文件。')
+        const name = documentName(query.get('name'))
+        const { directory } = await readState()
+        const uploaded = await saveUpload(req, directory, name)
+        let linkedFile
+        try {
+          const book = await update(async state => {
+            const existing = state.books.find(value => value.id === uploaded.id)
+            if (existing && (await stat(existing.file).catch(() => null))?.isFile()) return existing
+            let file = uploaded.file
+            try { await link(uploaded.temporary, file) }
+            catch (error) {
+              if (error.code !== 'EEXIST') throw error
+              file = uploaded.file.slice(0, -4) + '-' + randomUUID().slice(0, 8) + '.pdf'
+              await link(uploaded.temporary, file)
+            }
+            linkedFile = file
+            if (existing) {
+              existing.file = file
+              return existing
+            }
+            const entry = { id: uploaded.id, name, file, page: 1, pages: 0, offset: 0, progressAt: 0, updatedAt: Date.now() }
+            state.books.push(entry)
+            return entry
+          })
+          linkedFile = undefined
+          json(res, 200, book)
+        } finally {
+          if (linkedFile) await unlink(linkedFile).catch(() => {})
+          await unlink(uploaded.temporary).catch(() => {})
+        }
+        return
+      }
+
+      const [, id, operation] = /^library\/([a-f0-9]{32})\/(pdf|progress|session)$/.exec(route) || []
+      if (operation === 'pdf' && req.method === 'GET') {
+        const book = record(await readState(), id)
+        const handle = await open(book.file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0))
+          .catch(() => fail(404, '找不到保存的 PDF，请重新导入源文件。'))
+        try {
+          const file = await handle.stat()
+          if (!file.isFile()) fail(404, '找不到保存的 PDF。')
+          res.writeHead(200, {
+            'content-type': 'application/pdf', 'content-length': file.size,
+            'cache-control': 'no-store', 'x-content-type-options': 'nosniff',
+          })
+          await pipeline(handle.createReadStream({ autoClose: false }), res)
+        } finally {
+          await handle.close()
+        }
+        return
+      }
+      if (operation === 'progress' && req.method === 'PUT') {
+        const { page, pages, offset, at } = await readJson(req)
+        if (!Number.isSafeInteger(page) || !Number.isSafeInteger(pages) || page < 1 || page > pages
+          || !Number.isFinite(offset) || !Number.isSafeInteger(at)) fail(400, '阅读进度无效。')
+        await update(state => {
+          const book = record(state, id)
+          if (at < book.progressAt) return
+          Object.assign(book, { page, pages, offset, progressAt: at, updatedAt: Date.now() })
+        })
+        json(res, 200, { ok: true })
+        return
+      }
+      if (operation === 'session' && req.method === 'PUT') {
+        const { sessionId } = await readJson(req)
+        if (typeof sessionId !== 'string' || !/^[-a-z0-9_]{1,128}$/i.test(sessionId)) fail(400, '会话标识无效。')
+        await update(state => { record(state, id).sessionId = sessionId })
+        json(res, 200, { ok: true })
+        return
+      }
+      json(res, 404, { error: '找不到阅读台操作。' })
+    } catch (error) {
+      if (!res.headersSent && !res.destroyed) {
+        json(res, error.status || 500, { error: error.status ? error.message : '读写阅读台失败 · ' + error.message })
+      }
+    }
+  }
+}

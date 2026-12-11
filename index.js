@@ -1,3 +1,4 @@
+import { createLibraryHandler } from './library.js'
 import { createReadStream } from 'node:fs'
 import { stat } from 'node:fs/promises'
 import { createRequire } from 'node:module'
@@ -6,7 +7,7 @@ import { pipeline } from 'node:stream'
 import { fileURLToPath } from 'node:url'
 
 export const name = 'dsh-pdf-study'
-export const inject = ['webServer']
+export const inject = ['webServer', 'connection']
 
 const prefix = '/dsh-pdf-study/'
 const require = createRequire(import.meta.url)
@@ -33,11 +34,17 @@ function asset(path) {
 }
 
 export function apply(ctx) {
+  const library = createLibraryHandler(ctx.connection)
   ctx.effect(() => ctx.webServer.register({
     kind: 'prefix',
     path: prefix.slice(0, -1),
     handler: async (req, res) => {
       const pathname = req.url?.split('?')[0] ?? ''
+      const route = pathname.slice(prefix.length)
+      if (pathname.startsWith(prefix) && (route === 'library' || route.startsWith('library/'))) {
+        await library(req, res, route, new URL(req.url, 'http://dsh.local').searchParams)
+        return
+      }
       const entry = pathname.startsWith(prefix) ? asset(pathname.slice(prefix.length)) : undefined
       const file = entry && ['GET', 'HEAD'].includes(req.method) ? await stat(entry[0]).catch(() => null) : null
       if (!file?.isFile()) {
