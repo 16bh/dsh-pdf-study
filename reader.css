@@ -114,6 +114,28 @@ body[data-dsh-maid-atelier] .dsh-pdf-study-menu {
 }
 .dsh-pdf-study-page + .dsh-pdf-study-page { margin-top: 12px; }
 .dsh-pdf-study-page canvas { display: block; width: 100%; height: 100%; }
+.dsh-pdf-study-ink-defs { position: absolute; }
+.dsh-pdf-study-surface[data-maid-paper] .dsh-pdf-study-page {
+  background: #121f43f0;
+  border-radius: 18px 18px 18px 7px;
+  box-shadow: 0 4px 16px #00000038;
+  overflow: clip;
+}
+.dsh-pdf-study-surface[data-maid-paper] .dsh-pdf-study-page::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border: 1px solid #d3b47766;
+  border-radius: inherit;
+  pointer-events: none;
+}
+.dsh-pdf-study-surface[data-maid-paper] canvas { filter: var(--pdf-ink-filter); }
+/* The skin adds a blurred overlay to panels. Let this preset show the native scene. */
+body[data-dsh-maid-atelier][data-ds-dark-theme][data-maid-panel-page]
+  [class*="centerCol"]:has(.dsh-pdf-study-surface[data-maid-paper])::before {
+  background: transparent;
+  backdrop-filter: none;
+}
 .dsh-pdf-study-layer { position: absolute; inset: 0; }
 .dsh-pdf-study-page-error {
   position: absolute;

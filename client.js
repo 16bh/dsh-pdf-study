@@ -21,7 +21,7 @@ window.__ModuleLoader__.load({
       light: { label: 'Solarized 浅色', paper: '#fdf6e3', ink: '#586e75', surround: '#eee8d5' },
       dark: { label: 'Solarized 深色', paper: '#002b36', ink: '#93a1a1', darkPaper: true, surround: '#073642' },
       maid: {
-        label: 'Maid Atelier 深蓝', paper: '#0a122a', ink: '#e7ecf7', darkPaper: true,
+        label: 'Maid Atelier 深蓝', darkPaper: true,
         surround: 'var(--pdf-maid-surround, #080f27)',
       },
       custom: { label: '自定义' },
@@ -208,6 +208,14 @@ window.__ModuleLoader__.load({
       const luminance = 0.2126 * red + 0.7152 * green + 0.0722 * blue
       const darkPaper = luminance < 0.179
       return { paper, ink: darkPaper ? '#ffffff' : '#000000', darkPaper }
+    }
+
+    function MaidPageInk({ id }) {
+      // Map PDF paper luminance to transparency so the CSS card can reveal the scene.
+      const whiteToTransparent = '0 0 0 0 .905882  0 0 0 0 .925490  0 0 0 0 .968627  -.2126 -.7152 -.0722 0 1'
+      return h('svg', { width: 0, height: 0, className: 'dsh-pdf-study-ink-defs', 'aria-hidden': true },
+        h('defs', null, h('filter', { id, colorInterpolationFilters: 'sRGB' },
+          h('feColorMatrix', { type: 'matrix', values: whiteToTransparent }))))
     }
 
     function studyIcon(path, size = 15) {
@@ -673,6 +681,7 @@ window.__ModuleLoader__.load({
       const [chatOpen, setChatOpen] = useState(false)
       const [chatQuote, setChatQuote] = useState(null)
       const chatId = useId()
+      const maidInkId = useId()
       const [noteFilter, setNoteFilter] = useState('all')
       const [activeNote, setActiveNote] = useState(null)
       const [noteDraft, setNoteDraft] = useState(null)
@@ -1090,6 +1099,7 @@ window.__ModuleLoader__.load({
 
       const button = (label, onClick, attrs = {}) => h('button', { type: 'button', onClick, ...attrs }, label)
       const colors = backgroundColors(preference)
+      const maid = preference.mode === 'maid'
       const askDisabled = opening || asking
       const canMark = selection && selection.text.length <= 2000 && selection.rects.length > 0 && selection.rects.length <= 192
       const openButton = !entry && button(book ? '换文件' : '打开 PDF', () => fileInput.current?.click(), { disabled: opening || writingNote })
@@ -1155,6 +1165,7 @@ window.__ModuleLoader__.load({
         ),
         status && h('div', { className: 'dsh-pdf-study-status', role: 'status' }, status),
         book && h('div', { className: 'dsh-pdf-study-workspace', ref: container },
+          maid && h(MaidPageInk, { id: maidInkId }),
           h('div', {
             key: book.id,
             className: 'dsh-pdf-study-surface',
@@ -1162,8 +1173,13 @@ window.__ModuleLoader__.load({
             tabIndex: 0,
             'aria-label': '连续阅读区',
             'data-dark-paper': colors.darkPaper || undefined,
+            'data-maid-paper': maid || undefined,
             onScroll,
-            style: { '--pdf-paper': colors.paper, '--pdf-surround': colors.surround ?? colors.paper },
+            style: {
+              '--pdf-paper': colors.paper,
+              '--pdf-surround': colors.surround ?? colors.paper,
+              '--pdf-ink-filter': maid ? 'url("#' + maidInkId + '")' : undefined,
+            },
           }, Array.from({ length: book.pages }, (_, index) => {
             const number = index + 1
             return h(PdfPage, {
@@ -1417,7 +1433,7 @@ window.__ModuleLoader__.load({
         ctx.effect(() => {
           const style = document.createElement('link')
           style.rel = 'stylesheet'
-          style.href = new URL('reader.css?v=12', assets).href
+          style.href = new URL('reader.css?v=13', assets).href
           document.head.append(style)
           const followCitation = event => openCitation(event, ctx.layout)
           const persist = () => { for (const book of readers.values()) flushProgress(book) }
