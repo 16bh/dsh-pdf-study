@@ -2,7 +2,7 @@ window.__ModuleLoader__.load({
   id: 'dsh-pdf-study',
   factory(require) {
     const React = require('react')
-    const { Menu, IconChevronDownOutlineRegular } = require('@deepseek-ai/dsh-client-ui-primitives')
+    const { Menu, IconChevronDownOutlineRegular, observeComposition } = require('@deepseek-ai/dsh-client-ui-primitives')
     const { createElement: h, memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } = React
     const viewId = 'dsh-pdf-study'
     const panelId = 'dsh-pdf-study-library'
@@ -529,6 +529,7 @@ window.__ModuleLoader__.load({
       const [reload, setReload] = useState(0)
       const request = useRef(null)
       const delivered = useRef(null)
+      const composition = useRef(null)
       const input = useRef(null)
       const log = useRef(null)
       const atEnd = useRef(true)
@@ -546,7 +547,14 @@ window.__ModuleLoader__.load({
         return () => load.abort()
       }, [path, reload])
 
-      useEffect(() => () => request.current?.abort(), [])
+      useEffect(() => {
+        const watcher = observeComposition(document)
+        composition.current = watcher
+        return () => {
+          watcher.dispose()
+          request.current?.abort()
+        }
+      }, [])
 
       useEffect(() => {
         if (visible) input.current?.focus({ preventScroll: true })
@@ -559,7 +567,8 @@ window.__ModuleLoader__.load({
 
       async function sendQuestion(event) {
         event.preventDefault()
-        const text = question.trim()
+        const draft = question
+        const text = draft.trim()
         if (!text || !history || !latestSource || request.current) return
         const repeat = delivered.current?.question === text && delivered.current.quote === quote
         const id = repeat ? delivered.current.id : crypto.randomUUID()
@@ -568,7 +577,9 @@ window.__ModuleLoader__.load({
         request.current = controller
         atEnd.current = true
         setError('')
+        setQuestion('')
         setPartial({ id, question: text, source: quote, answer: '' })
+        input.current?.focus({ preventScroll: true })
         try {
           const body = await libraryRequest(path, {
             method: 'POST', data: { id, question: text, source: quote ?? undefined }, signal: controller.signal, stream: true,
@@ -580,7 +591,6 @@ window.__ModuleLoader__.load({
             if (event.type === 'done') {
               const turn = event.turn
               setHistory(current => [...current.filter(item => item.id !== turn.id), turn])
-              setQuestion('')
               onConsumeQuote(quote)
               delivered.current = null
               return
@@ -588,6 +598,7 @@ window.__ModuleLoader__.load({
           }
           throw new Error('回答连接中断，请重试。')
         } catch (reason) {
+          setQuestion(draft)
           setError(controller.signal.aborted ? '已停止回答。' : reason.message)
         } finally {
           request.current = null
@@ -644,10 +655,11 @@ window.__ModuleLoader__.load({
             placeholder: history?.length ? '继续追问…' : '想问什么？',
             onChange: event => setQuestion(event.target.value),
             onKeyDown: event => {
-              if (event.key === 'Enter' && (event.metaKey || event.ctrlKey) && !event.nativeEvent.isComposing) {
-                event.preventDefault()
-                event.currentTarget.form.requestSubmit()
-              }
+              if (event.key !== 'Enter' || event.defaultPrevented || event.shiftKey || event.altKey
+                || (event.ctrlKey && event.metaKey) || event.getModifierState('AltGraph')
+                || composition.current?.guards(event.nativeEvent) || event.nativeEvent.isComposing) return
+              event.preventDefault()
+              if (!event.repeat) event.currentTarget.form.requestSubmit()
             },
           }),
           h('div', { className: 'dsh-pdf-study-chat-send' },
