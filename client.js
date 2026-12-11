@@ -3,7 +3,7 @@ window.__ModuleLoader__.load({
   factory(require) {
     const React = require('react')
     const { Menu, IconChevronDownOutlineRegular } = require('@deepseek-ai/dsh-client-ui-primitives')
-    const { createElement: h, memo, useEffect, useLayoutEffect, useRef, useState } = React
+    const { createElement: h, memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } = React
     const viewId = 'dsh-pdf-study'
     const panelId = 'dsh-pdf-study-library'
     let readingSelection = null
@@ -19,14 +19,18 @@ window.__ModuleLoader__.load({
     const backgrounds = {
       default: { label: '默认' },
       light: { label: 'Solarized 浅色', paper: '#fdf6e3', ink: '#586e75', surround: '#eee8d5' },
-      dark: { label: 'Solarized 深色', paper: '#002b36', ink: '#93a1a1', surround: '#073642' },
+      dark: { label: 'Solarized 深色', paper: '#002b36', ink: '#93a1a1', darkPaper: true, surround: '#073642' },
       maid: {
-        label: 'Maid Atelier 深蓝', paper: '#0a122a', ink: '#e7ecf7',
+        label: 'Maid Atelier 深蓝', paper: '#0a122a', ink: '#e7ecf7', darkPaper: true,
         surround: 'var(--pdf-maid-surround, #080f27)',
       },
       custom: { label: '自定义' },
     }
     const backgroundItems = Object.entries(backgrounds).map(([id, { label }]) => ({ id, label }))
+    const emptyAnnotations = []
+    const annotationFilters = { all: '全部', note: '批注', line: '划线' }
+    const noteIconPath = 'M5 4h14a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2h-6l-4 3v-3H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2ZM7 9h10m-10 4h7'
+    const underlineIconPath = 'M7 4v7a5 5 0 0 0 10 0V4M5 21h14'
     const bookMenuItems = [{ id: 'rename', label: '重命名' }]
     let savedBackground
     let engine
@@ -179,15 +183,228 @@ window.__ModuleLoader__.load({
       const rgb = paper.slice(1).match(/../g).map(pair => Number.parseInt(pair, 16) / 255)
       const [red, green, blue] = rgb.map(channel => channel <= 0.04045 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4)
       const luminance = 0.2126 * red + 0.7152 * green + 0.0722 * blue
-      return { paper, ink: luminance < 0.179 ? '#ffffff' : '#000000' }
+      const darkPaper = luminance < 0.179
+      return { paper, ink: darkPaper ? '#ffffff' : '#000000', darkPaper }
     }
 
-    const PdfPage = memo(function PdfPage({ book, number, width, nearby, paper, ink }) {
+    function studyIcon(path, size = 15) {
+      return h('svg', {
+        width: size, height: size, viewBox: '0 0 24 24', fill: 'none',
+        stroke: 'currentColor', strokeWidth: 1.5, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': true,
+      }, h('path', { d: path }))
+    }
+
+    function readSelection(book, surface) {
+      const selected = window.getSelection()
+      if (!selected?.rangeCount || selected.isCollapsed) return null
+      const range = selected.getRangeAt(0)
+      const pageOf = node => (node.nodeType === Node.ELEMENT_NODE ? node : node.parentElement)?.closest('[data-pdf-page]')
+      const page = pageOf(range.startContainer)
+      const layer = page?.querySelector('.textLayer')
+      if (!layer || page !== pageOf(range.endContainer) || !surface.contains(page) || !range.intersectsNode(layer)) return null
+
+      const text = range.toString().trim()
+      if (!text) return null
+      const number = Number(page.dataset.pdfPage)
+      const viewport = book.pageViewports.get(number)
+      const bounds = page.getBoundingClientRect()
+      const reading = surface.getBoundingClientRect()
+      if (!viewport || !bounds.width || !bounds.height) return null
+
+      const rects = new Map()
+      let anchor
+      for (const rect of range.getClientRects()) {
+        const left = Math.max(rect.left, bounds.left)
+        const top = Math.max(rect.top, bounds.top)
+        const right = Math.min(rect.right, bounds.right)
+        const bottom = Math.min(rect.bottom, bounds.bottom)
+        if (right - left < 0.5 || bottom - top < 0.5) continue
+        if (!anchor && bottom > reading.top && top < reading.bottom && right > reading.left && left < reading.right) {
+          anchor = { x: (left + right) / 2, top: Math.max(top, reading.top), bottom }
+        }
+        const a = viewport.convertToPdfPoint((left - bounds.left) * viewport.width / bounds.width,
+          (top - bounds.top) * viewport.height / bounds.height)
+        const b = viewport.convertToPdfPoint((right - bounds.left) * viewport.width / bounds.width,
+          (bottom - bounds.top) * viewport.height / bounds.height)
+        const geometry = [Math.min(a[0], b[0]), Math.min(a[1], b[1]), Math.max(a[0], b[0]), Math.max(a[1], b[1])]
+        rects.set(geometry.map(value => value.toFixed(2)).join(','), geometry)
+      }
+      return anchor ? { id: crypto.randomUUID(), page: number, text, rects: Array.from(rects.values()), anchor } : null
+    }
+
+    function annotationBox(viewport, [left, bottom, right, top]) {
+      const [x1, y1] = viewport.convertToViewportPoint(left, bottom)
+      const [x2, y2] = viewport.convertToViewportPoint(right, top)
+      return {
+        left: Math.min(x1, x2) / viewport.width,
+        top: Math.min(y1, y2) / viewport.height,
+        width: Math.abs(x2 - x1) / viewport.width,
+        height: Math.abs(y2 - y1) / viewport.height,
+      }
+    }
+
+    const PageAnnotations = memo(function PageAnnotations({ viewport, annotations, activeId, onOpen, scale }) {
+      const lines = []
+      const notes = []
+      for (const item of annotations) {
+        let first
+        for (const [index, rect] of item.rects.entries()) {
+          const box = annotationBox(viewport, rect)
+          if (!first || box.top < first.top) first = box
+          lines.push(h('div', {
+            key: item.id + ':' + index,
+            className: 'dsh-pdf-study-mark',
+            'data-active': item.id === activeId || undefined,
+            style: {
+              left: 100 * box.left + '%', top: 100 * box.top + '%',
+              width: 100 * box.width + '%', height: 100 * box.height + '%',
+            },
+          }))
+        }
+        if (item.note && first) notes.push({ item, top: 100 * (first.top + first.height / 2) })
+      }
+      notes.sort((a, b) => a.top - b.top)
+      let previousPin = -26
+      const pins = notes.map(({ item, top }) => {
+        const center = Math.max(previousPin + 26, top * viewport.height * scale / 100)
+        previousPin = center
+        return h('button', {
+          key: item.id, type: 'button', className: 'dsh-pdf-study-pin',
+          'aria-label': '查看第 ' + item.page + ' 页批注 · ' + item.text.slice(0, 36),
+          'aria-current': item.id === activeId ? 'true' : undefined,
+          title: item.note.slice(0, 100),
+          style: { top: center + 'px' },
+          onClick: () => onOpen(item),
+        }, studyIcon(noteIconPath, 13))
+      })
+      return h('div', { className: 'dsh-pdf-study-marks' },
+        h('div', { 'aria-hidden': true }, lines), pins)
+    })
+
+    function SelectionToolbar({ container, selection, writesDisabled, askDisabled, onLine, onNote, onAsk, toolbar }) {
+      useLayoutEffect(() => {
+        const node = toolbar.current
+        const bounds = container.current.getBoundingClientRect()
+        const { x, top, bottom } = selection.anchor
+        const padding = 6
+        const left = Math.max(padding, Math.min(x - bounds.left - node.offsetWidth / 2, bounds.width - node.offsetWidth - padding))
+        const above = top - bounds.top - node.offsetHeight - 8
+        const below = bottom - bounds.top + 8
+        node.style.left = left + 'px'
+        node.style.top = Math.max(padding, Math.min(above >= padding ? above : below,
+          bounds.height - node.offsetHeight - padding)) + 'px'
+      }, [selection, container, toolbar])
+      return h('div', {
+        className: 'dsh-pdf-study-selection', ref: toolbar, role: 'group', 'aria-label': '选中文字操作',
+        onMouseDown: event => event.preventDefault(),
+      },
+        h('button', { type: 'button', disabled: writesDisabled, onClick: onLine }, studyIcon(underlineIconPath), '划线'),
+        h('button', { type: 'button', disabled: writesDisabled, onClick: onNote }, studyIcon(noteIconPath), '写批注'),
+        h('button', { type: 'button', disabled: askDisabled, onClick: onAsk }, '问这段'),
+      )
+    }
+
+    function AnnotationDrawer({ drawerId, items, filter, activeId, draft, pending, loading, error,
+      onClose, onFilter, onSelect, onEdit, onRemove, onChange, onSave, onCancel, onRetry }) {
+      const [deleteId, setDeleteId] = useState(null)
+      const drawerScroll = useRef(null)
+      useLayoutEffect(() => {
+        if (!draft && activeId) drawerScroll.current?.querySelector('[data-active]')?.scrollIntoView({ block: 'nearest' })
+      }, [activeId, filter, draft])
+      useEffect(() => setDeleteId(null), [activeId])
+      const list = items.filter(item => filter === 'all' || (filter === 'note') === Boolean(item.note))
+      const groups = new Map()
+      for (const item of list) {
+        if (!groups.has(item.page)) groups.set(item.page, [])
+        groups.get(item.page).push(item)
+      }
+      return h('aside', {
+        className: 'dsh-pdf-study-notes', id: drawerId, 'aria-labelledby': drawerId + '-title',
+      },
+        h('header', { className: 'dsh-pdf-study-notes-head' },
+          h('h2', { id: drawerId + '-title' }, '本书批注'),
+          h('button', { type: 'button', 'aria-label': '关闭批注面板', onClick: onClose },
+            studyIcon('m6 6 12 12M18 6 6 18')),
+        ),
+        h('div', { className: 'dsh-pdf-study-notes-content', ref: drawerScroll },
+          draft && h('form', {
+            className: 'dsh-pdf-study-note-editor', onSubmit: onSave,
+            onKeyDown: event => {
+              if (event.key === 'Escape' && !pending) {
+                event.stopPropagation()
+                onCancel()
+              }
+            },
+          },
+            h('h3', null, draft.original?.note ? '编辑批注' : '写批注'),
+            h('blockquote', null, draft.item.text),
+            h('textarea', {
+              'aria-label': '批注内容', maxLength: 1000, autoFocus: true, rows: 3, value: draft.note, readOnly: pending,
+              placeholder: '记下疑问、理解或联想…', onChange: event => onChange(event.target.value),
+            }),
+            h('div', { className: 'dsh-pdf-study-note-actions' },
+              h('button', { type: 'button', disabled: pending, onClick: onCancel }, '取消'),
+              h('button', { type: 'submit', className: 'dsh-pdf-study-note-save', disabled: pending || !draft.note.trim() },
+                pending ? '保存中…' : '保存批注'),
+            ),
+          ),
+          error && h('div', { className: 'dsh-pdf-study-note-error', role: 'alert' },
+            error, loading && h('button', { type: 'button', onClick: onRetry }, '重试'),
+          ),
+          h('nav', { className: 'dsh-pdf-study-note-filters', 'aria-label': '筛选批注和划线' },
+            Object.entries(annotationFilters).map(([id, label]) => h('button', {
+              key: id, type: 'button', 'aria-pressed': filter === id, onClick: () => onFilter(id),
+            }, label)),
+          ),
+          !error && !list.length && h('p', { className: 'dsh-pdf-study-note-empty' },
+            loading ? '正在读取批注…' : items.length ? '当前筛选没有标记。' : '选中正文，添加划线或批注。'),
+          Array.from(groups.entries()).sort(([a], [b]) => a - b).map(([page, annotations]) => h('section', { key: page },
+            h('h3', { className: 'dsh-pdf-study-note-page' }, '第 ' + page + ' 页'),
+            annotations.map(item => h('article', {
+              key: item.id, className: 'dsh-pdf-study-note-row',
+              'data-active': item.id === activeId || undefined, 'data-annotation': item.id,
+            },
+              h('button', {
+                type: 'button', className: 'dsh-pdf-study-note-locate',
+                'aria-current': item.id === activeId ? 'true' : undefined, onClick: () => onSelect(item),
+              },
+                h('span', { className: 'dsh-pdf-study-note-kind' },
+                  studyIcon(item.note ? noteIconPath : underlineIconPath, 13), item.note ? '批注' : '划线'),
+                h('span', { className: 'dsh-pdf-study-note-quote' }, item.text),
+                item.note && h('span', { className: 'dsh-pdf-study-note-text' }, item.note),
+              ),
+              item.id === activeId && h('div', { className: 'dsh-pdf-study-note-actions' },
+                h('button', { type: 'button', disabled: pending, onClick: () => onEdit(item) }, item.note ? '编辑批注' : '加批注'),
+                h('button', {
+                  type: 'button', disabled: pending || deleteId === item.id,
+                  onClick: () => setDeleteId(item.id),
+                }, '删除'),
+                deleteId === item.id && h(React.Fragment, null,
+                  h('button', { type: 'button', disabled: pending, onClick: () => onRemove(item) }, '确认删除'),
+                  h('button', { type: 'button', disabled: pending, onClick: () => setDeleteId(null) }, '取消'),
+                ),
+              ),
+            )),
+          )),
+        ),
+      )
+    }
+
+    const PdfPage = memo(function PdfPage({ book, number, width, nearby, paper, ink,
+      annotations, activeId, jump, onPosition, onOpenAnnotation }) {
       const [size, setSize] = useState(() => book.pageSizes.get(number) ?? book.firstSize)
       const [error, setError] = useState('')
       const canvas = useRef(null)
       const textLayer = useRef(null)
+      const pageViewport = book.pageViewports.get(number)
       const scale = Math.min(Math.max((width - 28) / size.width, 0.01), 1.4)
+
+      useLayoutEffect(() => {
+        if (jump && nearby && width && pageViewport) {
+          const top = Math.min(...jump.rects.map(rect => annotationBox(pageViewport, rect).top))
+          onPosition(number, top)
+        }
+      }, [jump, nearby, pageViewport, width, number, onPosition])
 
       useEffect(() => {
         if (!nearby || width === 0) return
@@ -208,6 +425,7 @@ window.__ModuleLoader__.load({
           if (cancelled) return
           const original = pdfPage.getViewport({ scale: 1 })
           const dimensions = { width: original.width, height: original.height }
+          book.pageViewports.set(number, original)
           book.pageSizes.set(number, dimensions)
           setSize(dimensions)
           const fittedScale = Math.min(Math.max((width - 28) / original.width, 0.01), 1.4)
@@ -250,6 +468,9 @@ window.__ModuleLoader__.load({
       },
       nearby && h('canvas', { key: width + ':' + (paper ?? ''), ref: canvas, 'aria-label': 'PDF 第 ' + number + ' 页' }),
       nearby && h('div', { className: 'dsh-pdf-study-layer', ref: textLayer }),
+      nearby && pageViewport && annotations.length > 0 && h(PageAnnotations, {
+        viewport: pageViewport, annotations, activeId, onOpen: onOpenAnnotation, scale,
+      }),
       nearby && error && h('div', { className: 'dsh-pdf-study-page-error', role: 'status' }, error))
     })
 
@@ -283,8 +504,33 @@ window.__ModuleLoader__.load({
       const [nearby, setNearby] = useState(null)
       const [preference, setPreference] = useState(readBackground)
       const [backgroundMenuOpen, setBackgroundMenuOpen] = useState(false)
+      const [annotationState, setAnnotationState] = useState(null)
+      const [annotationReload, setAnnotationReload] = useState(0)
+      const [notesOpen, setNotesOpen] = useState(false)
+      const [noteFilter, setNoteFilter] = useState('all')
+      const [activeNote, setActiveNote] = useState(null)
+      const [noteDraft, setNoteDraft] = useState(null)
+      const [jump, setJump] = useState(null)
+      const [writingNote, setWritingNote] = useState(false)
+      const [noteError, setNoteError] = useState('')
+      const drawerId = useId()
+      const annotationDoc = annotationState?.bookId === book?.id ? annotationState : null
+      const annotations = annotationDoc?.items ?? emptyAnnotations
+      const annotationsByPage = useMemo(() => {
+        const groups = new Map()
+        for (const item of annotations) {
+          if (!groups.has(item.page)) groups.set(item.page, [])
+          groups.get(item.page).push(item)
+        }
+        return groups
+      }, [annotations])
+      const activeNotePage = annotations.find(item => item.id === activeNote)?.page
       const bookName = entry?.name ?? book?.record.name
       const fileInput = useRef(null)
+      const container = useRef(null)
+      const selectionToolbar = useRef(null)
+      const notesToggle = useRef(null)
+      const writing = useRef(false)
       const surface = useRef(null)
       const openRequest = useRef(null)
       const askRequest = useRef(null)
@@ -304,14 +550,14 @@ window.__ModuleLoader__.load({
         }
       }
 
-      function scrollToPage(number, offset) {
+      const scrollToPage = useCallback((number, offset) => {
         const node = surface.current
         const box = node?.children[number - 1]
         if (box) {
           node.scrollTop = box.offsetTop - 16 + box.offsetHeight * offset
           jumpTop.current = node.scrollTop
         }
-      }
+      }, [])
 
       function go(target) {
         setPageField(null)
@@ -326,6 +572,7 @@ window.__ModuleLoader__.load({
       }
 
       function onScroll(event) {
+        setSelection(null)
         const node = event.currentTarget
         if (scrollFrame.current) return
         scrollFrame.current = requestAnimationFrame(() => {
@@ -344,9 +591,24 @@ window.__ModuleLoader__.load({
       }
 
       function onKeyDown(event) {
+        if (event.key === 'Escape' && selection) {
+          window.getSelection()?.removeAllRanges()
+          setSelection(null)
+          surface.current?.focus({ preventScroll: true })
+          event.stopPropagation()
+          return
+        }
+        if (event.key === 'Tab' && !event.shiftKey && selection && event.target === surface.current) {
+          const first = selectionToolbar.current?.querySelector('button:not(:disabled)')
+          if (first) {
+            first.focus()
+            event.preventDefault()
+            return
+          }
+        }
         if (!book || opening || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey
           || event.defaultPrevented
-          || event.target.closest('input,textarea,[contenteditable="true"],[role="menu"],[aria-haspopup="menu"]')) return
+          || event.target.closest('input,textarea,[contenteditable="true"],[role="menu"],[aria-haspopup="menu"],.dsh-pdf-study-notes,.dsh-pdf-study-selection')) return
         const step = { ArrowLeft: -1, ArrowUp: -1, ArrowRight: 1, ArrowDown: 1 }[event.key]
         if (!step) return
         event.preventDefault()
@@ -358,7 +620,10 @@ window.__ModuleLoader__.load({
         if (!book) return
         const node = surface.current
         setWidth(node.clientWidth)
-        const resize = new ResizeObserver(() => setWidth(node.clientWidth))
+        const resize = new ResizeObserver(() => {
+          setWidth(node.clientWidth)
+          setSelection(null)
+        })
         resize.observe(node)
         const observer = new IntersectionObserver(entries => {
           setNearby(previous => {
@@ -425,23 +690,114 @@ window.__ModuleLoader__.load({
 
       useEffect(() => {
         if (!book) return
+        const node = surface.current
+        let timer
         const update = () => {
-          const current = window.getSelection()
-          const pageOf = node => (node?.parentElement ?? node)?.closest?.('.textLayer')
-            ?.closest('[data-pdf-page]')
-          const from = pageOf(current?.anchorNode)
-          const to = pageOf(current?.focusNode)
-          const text = !current?.isCollapsed && from && from === to && surface.current?.contains(from)
-            ? current.toString().trim()
-            : ''
-          setSelection(text ? { page: Number(from.dataset.pdfPage), text } : null)
+          clearTimeout(timer)
+          timer = setTimeout(() => setSelection(readSelection(book, node)), 100)
         }
         document.addEventListener('selectionchange', update)
-        return () => document.removeEventListener('selectionchange', update)
+        return () => {
+          clearTimeout(timer)
+          document.removeEventListener('selectionchange', update)
+        }
       }, [book])
 
+      useEffect(() => {
+        if (!book) return
+        const controller = new AbortController()
+        const { id: bookId } = book
+        setAnnotationState(null)
+        setNoteError('')
+        void libraryRequest('/' + bookId + '/annotations', { signal: controller.signal }).then(result => {
+          if (!controller.signal.aborted) setAnnotationState({ bookId, items: result.annotations })
+        }).catch(error => {
+          if (!controller.signal.aborted) setNoteError('读取批注失败 · ' + error.message)
+        })
+        return () => controller.abort()
+      }, [book?.id, annotationReload])
+
+      const openAnnotation = useCallback(item => {
+        setActiveNote(item.id)
+        setNoteFilter('all')
+        setNotesOpen(true)
+      }, [])
+
+      const positionAnnotation = useCallback((number, top) => {
+        const box = surface.current?.children[number - 1]
+        if (!box?.offsetHeight) return
+        const offset = Math.max(0, top - 96 / box.offsetHeight)
+        scrollToPage(number, offset)
+        book.pageOffset = offset
+        updateProgress(book)
+        setJump(null)
+      }, [book, scrollToPage])
+
+      function locateAnnotation(item) {
+        openAnnotation(item)
+        go(item.page)
+        setJump(item)
+      }
+
+      function closeNotes() {
+        setNotesOpen(false)
+        notesToggle.current?.focus({ preventScroll: true })
+      }
+
+      function editAnnotation(item, original = null) {
+        window.getSelection()?.removeAllRanges()
+        setSelection(null)
+        setNoteError('')
+        setNoteDraft({ item, original, note: original?.note ?? '' })
+        setNotesOpen(true)
+      }
+
+      async function writeAnnotation(item, note, method) {
+        if (!annotationDoc || opening || writing.current) return
+        writing.current = true
+        setWritingNote(true)
+        setNoteError('')
+        try {
+          const route = '/' + book.id + '/annotations' + (method === 'POST' ? '' : '/' + item.id)
+          const { id, page, rects, text } = item
+          const data = method === 'POST' ? { id, page, rects, text, note }
+            : method === 'PATCH' ? { note } : undefined
+          const result = await libraryRequest(route, { method, data })
+          setAnnotationState(previous => {
+            if (previous?.bookId !== book.id) return previous
+            const remaining = previous.items.filter(value => value.id !== id)
+            if (method !== 'DELETE') remaining.push(result)
+            return { ...previous, items: remaining.sort((a, b) => a.page - b.page) }
+          })
+          if (method === 'DELETE') {
+            setActiveNote(null)
+            if (noteDraft?.item.id === id) setNoteDraft(null)
+          } else {
+            setActiveNote(id)
+            setNoteFilter('all')
+            if (noteDraft?.item.id === id) setNoteDraft(null)
+          }
+          if (selection?.id === id) {
+            window.getSelection()?.removeAllRanges()
+            setSelection(null)
+          }
+        } catch (error) {
+          setNoteError(error.message)
+          setNotesOpen(true)
+        } finally {
+          writing.current = false
+          setWritingNote(false)
+        }
+      }
+
+      function saveNote(event) {
+        event.preventDefault()
+        const note = noteDraft?.note.trim()
+        if (note) void writeAnnotation(noteDraft.item, note, noteDraft.original ? 'PATCH' : 'POST')
+      }
+
       async function openBook(source, isFile = false) {
-        if (!source) return
+        if (!source || writing.current) return
         openRequest.current?.abort()
         askRequest.current?.abort()
         const controller = new AbortController()
@@ -477,12 +833,17 @@ window.__ModuleLoader__.load({
             pdfjs, task, doc: pdf, id: record.id, pages: pdf.numPages,
             page: startPage, pageOffset: startPage === record.page ? record.offset : 0,
             progressAt: record.progressAt, record,
-            firstSize, pageSizes: new Map([[1, firstSize]]), text: new Map(),
+            firstSize, pageSizes: new Map([[1, firstSize]]), pageViewports: new Map([[1, viewport]]), text: new Map(),
           }
           openRequest.current = null
           remember(sessionId, next)
           setBook(next)
           setSelection(null)
+          setNotesOpen(false)
+          setNoteDraft(null)
+          setActiveNote(null)
+          setNoteFilter('all')
+          setJump(null)
           setPage(startPage)
           setPageField(null)
           setStatus('')
@@ -548,7 +909,8 @@ window.__ModuleLoader__.load({
       const button = (label, onClick, attrs = {}) => h('button', { type: 'button', onClick, ...attrs }, label)
       const colors = backgroundColors(preference)
       const askDisabled = opening || asking
-      const openButton = !entry && button(book ? '换文件' : '打开 PDF', () => fileInput.current?.click(), { disabled: opening })
+      const canMark = selection && selection.text.length <= 2000 && selection.rects.length > 0 && selection.rects.length <= 192
+      const openButton = !entry && button(book ? '换文件' : '打开 PDF', () => fileInput.current?.click(), { disabled: opening || writingNote })
       return h('section', { className: 'dsh-pdf-study', 'aria-label': 'PDF 阅读器', onKeyDown },
         h('input', { ref: fileInput, type: 'file', accept: 'application/pdf,.pdf', hidden: true, onChange: onFileChange }),
         book ? h('div', { className: 'dsh-pdf-study-bar' },
@@ -563,9 +925,12 @@ window.__ModuleLoader__.load({
           }),
           h('span', null, '/ ' + book.pages),
           button('›', () => go(book.page + 1), { disabled: page === book.pages || opening, 'aria-label': '下一页' }),
-          selection ? button('问这段', () => void ask(selection), {
-            disabled: askDisabled, onMouseDown: event => event.preventDefault(),
-          }) : button('问本页', () => void ask(null), { disabled: askDisabled }),
+          button('问本页', () => void ask(null), { disabled: askDisabled }),
+          h('button', {
+            type: 'button', className: 'dsh-pdf-study-notes-toggle', ref: notesToggle,
+            'aria-expanded': notesOpen, 'aria-controls': notesOpen ? drawerId : undefined,
+            onClick: () => notesOpen ? closeNotes() : setNotesOpen(true),
+          }, studyIcon(noteIconPath), '批注', annotations.length > 0 && h('span', null, annotations.length)),
           h(Menu, {
             open: backgroundMenuOpen,
             onClose: () => setBackgroundMenuOpen(false),
@@ -599,22 +964,45 @@ window.__ModuleLoader__.load({
           entry && !opening && status && button('重试打开', () => void openBook(entry)),
         ),
         status && h('div', { className: 'dsh-pdf-study-status', role: 'status' }, status),
-        book && h('div', {
-          key: book.id,
-          className: 'dsh-pdf-study-surface',
-          ref: surface,
-          tabIndex: 0,
-          'aria-label': '连续阅读区',
-          onScroll,
-          style: { '--pdf-paper': colors.paper, '--pdf-surround': colors.surround ?? colors.paper },
-        }, Array.from({ length: book.pages }, (_, index) => {
-          const number = index + 1
-          return h(PdfPage, {
-            key: number, book, number, width,
-            nearby: nearby?.book === book ? nearby.pages.has(number) : number === page,
-            paper: colors.paper, ink: colors.ink,
-          })
-        })),
+        book && h('div', { className: 'dsh-pdf-study-workspace', ref: container },
+          h('div', {
+            key: book.id,
+            className: 'dsh-pdf-study-surface',
+            ref: surface,
+            tabIndex: 0,
+            'aria-label': '连续阅读区',
+            'data-dark-paper': colors.darkPaper || undefined,
+            onScroll,
+            style: { '--pdf-paper': colors.paper, '--pdf-surround': colors.surround ?? colors.paper },
+          }, Array.from({ length: book.pages }, (_, index) => {
+            const number = index + 1
+            return h(PdfPage, {
+              key: number, book, number, width,
+              nearby: nearby?.book === book ? nearby.pages.has(number) : number === page,
+              paper: colors.paper, ink: colors.ink,
+              annotations: annotationsByPage.get(number) ?? emptyAnnotations,
+              activeId: activeNotePage === number ? activeNote : null,
+              jump: jump?.page === number ? jump : null,
+              onPosition: positionAnnotation, onOpenAnnotation: openAnnotation,
+            })
+          })),
+          selection && !opening && h(SelectionToolbar, {
+            selection, container, toolbar: selectionToolbar, askDisabled,
+            writesDisabled: !annotationDoc || writingNote,
+            onLine: () => canMark ? void writeAnnotation(selection, '', 'POST') : setStatus('请缩短选区后再划线。'),
+            onNote: () => canMark ? editAnnotation(selection) : setStatus('请缩短选区后再写批注。'),
+            onAsk: () => void ask(selection),
+          }),
+          notesOpen && h(AnnotationDrawer, {
+            drawerId, items: annotations, filter: noteFilter, activeId: activeNote, draft: noteDraft,
+            pending: writingNote, loading: !annotationDoc, error: noteError,
+            onClose: closeNotes, onFilter: setNoteFilter, onSelect: locateAnnotation,
+            onEdit: item => editAnnotation(item, item), onRemove: item => void writeAnnotation(item, '', 'DELETE'),
+            onChange: note => setNoteDraft(previous => ({ ...previous, note })),
+            onSave: saveNote, onCancel: () => setNoteDraft(null),
+            onRetry: () => setAnnotationReload(value => value + 1),
+          }),
+        ),
       )
     }
 
@@ -861,7 +1249,7 @@ window.__ModuleLoader__.load({
         ctx.effect(() => {
           const style = document.createElement('link')
           style.rel = 'stylesheet'
-          style.href = new URL('reader.css?v=9', assets).href
+          style.href = new URL('reader.css?v=11', assets).href
           document.head.append(style)
           const followCitation = event => openCitation(event, ctx.layout)
           const persist = () => { for (const book of readers.values()) flushProgress(book) }

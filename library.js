@@ -7,6 +7,7 @@ import { Transform } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 
 const idPattern = /^[a-f0-9]{32}$/
+const annotationIdPattern = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/
 const defaultDirectory = join(homedir(), 'Documents', 'deepseek-harness', 'PDF')
 
 function fail(status, message) {
@@ -18,13 +19,13 @@ function json(res, status, data) {
   res.end(JSON.stringify(data))
 }
 
-async function readJson(req) {
+async function readJson(req, maxBytes = 16384) {
   if (!req.headers['content-type']?.startsWith('application/json')) fail(415, '请求格式不正确。')
   const chunks = []
   let size = 0
   for await (const chunk of req) {
     size += chunk.length
-    if (size > 16384) fail(413, '请求内容太长。')
+    if (size > maxBytes) fail(413, '请求内容太长。')
     chunks.push(chunk)
   }
   let payload
@@ -32,6 +33,25 @@ async function readJson(req) {
   catch { fail(400, '请求格式不正确。') }
   if (!payload || typeof payload !== 'object' || Array.isArray(payload)) fail(400, '请求格式不正确。')
   return payload
+}
+
+function annotationNote(note) {
+  if (typeof note !== 'string' || note.length > 1000) fail(400, '批注最多 1000 字。')
+  return note.trim()
+}
+
+function annotationData(payload, book) {
+  const { id, page, rects, text } = payload
+  if (typeof id !== 'string' || !annotationIdPattern.test(id)
+    || !Number.isSafeInteger(page) || page < 1 || page > (book.pages || 1000000)
+    || typeof text !== 'string' || text.length > 2000 || !text.trim()
+    || !Array.isArray(rects) || !rects.length || rects.length > 192
+    || rects.some(rect => !Array.isArray(rect) || rect.length !== 4
+      || rect.some(value => !Number.isFinite(value) || Math.abs(value) > 1e9)
+      || rect[0] >= rect[2] || rect[1] >= rect[3])) {
+    fail(400, '选区无效，请在同一页选中文字后重试。')
+  }
+  return { id, page, rects, text: text.trim(), note: annotationNote(payload.note) }
 }
 
 function documentName(value) {
@@ -67,23 +87,26 @@ async function saveUpload(req, directory, name) {
 export function createLibraryHandler(connection, statePath = join(homedir(), '.dsh', 'dsh-pdf-study', 'library.json')) {
   let tail = Promise.resolve()
 
-  async function readState() {
-    try { return JSON.parse(await readFile(statePath, 'utf8')) }
+  async function readStored(path, fallback) {
+    try { return JSON.parse(await readFile(path, 'utf8')) }
     catch (error) {
       if (error.code !== 'ENOENT') throw error
-      return { directory: defaultDirectory, books: [] }
+      return fallback
     }
   }
 
-  function update(action) {
+  const emptyLibrary = () => ({ directory: defaultDirectory, books: [] })
+  const readState = () => readStored(statePath, emptyLibrary())
+
+  function updateStored(path, fallback, action) {
     const result = tail.then(async () => {
-      const state = await readState()
-      const value = await action(state)
-      await mkdir(dirname(statePath), { recursive: true, mode: 0o700 })
-      const temporary = statePath + '.' + randomUUID() + '.tmp'
+      const data = await readStored(path, fallback)
+      const value = await action(data)
+      await mkdir(dirname(path), { recursive: true, mode: 0o700 })
+      const temporary = path + '.' + randomUUID() + '.tmp'
       try {
-        await writeFile(temporary, JSON.stringify(state, null, 2) + '\n', { flag: 'wx', mode: 0o600 })
-        await rename(temporary, statePath)
+        await writeFile(temporary, JSON.stringify(data, null, 2) + '\n', { flag: 'wx', mode: 0o600 })
+        await rename(temporary, path)
       } finally {
         await unlink(temporary).catch(() => {})
       }
@@ -93,10 +116,54 @@ export function createLibraryHandler(connection, statePath = join(homedir(), '.d
     return result
   }
 
+  const update = action => updateStored(statePath, emptyLibrary(), action)
+
   function record(state, id) {
     const book = idPattern.test(id) && state.books.find(value => value.id === id)
     if (!book) fail(404, '找不到这条阅读记录。')
     return book
+  }
+
+  async function handleAnnotations(req, res, bookId, annotationId) {
+    const book = record(await readState(), bookId)
+    const path = join(dirname(statePath), 'annotations', book.id + '.json')
+    if (!annotationId && req.method === 'GET') {
+      await tail
+      json(res, 200, { annotations: await readStored(path, []) })
+      return
+    }
+    if (!annotationId && req.method === 'POST') {
+      const annotation = annotationData(await readJson(req, 32768), book)
+      const saved = await updateStored(path, [], annotations => {
+        const existing = annotations.find(item => item.id === annotation.id)
+        if (existing) return existing
+        annotations.push(annotation)
+        return annotation
+      })
+      json(res, 200, saved)
+      return
+    }
+    if (annotationIdPattern.test(annotationId ?? '') && req.method === 'PATCH') {
+      const { note } = await readJson(req)
+      const value = annotationNote(note)
+      const saved = await updateStored(path, [], annotations => {
+        const annotation = annotations.find(item => item.id === annotationId)
+        if (!annotation) fail(404, '这条标记已删除。')
+        annotation.note = value
+        return annotation
+      })
+      json(res, 200, saved)
+      return
+    }
+    if (annotationIdPattern.test(annotationId ?? '') && req.method === 'DELETE') {
+      await updateStored(path, [], annotations => {
+        const index = annotations.findIndex(item => item.id === annotationId)
+        if (index !== -1) annotations.splice(index, 1)
+      })
+      json(res, 200, { ok: true })
+      return
+    }
+    fail(404, '找不到批注操作。')
   }
 
   return async function handleLibrary(req, res, route, query) {
@@ -163,6 +230,11 @@ export function createLibraryHandler(connection, statePath = join(homedir(), '.d
         return
       }
 
+      const annotationsRoute = /^library\/([a-f0-9]{32})\/annotations(?:\/([a-f0-9-]+))?$/.exec(route)
+      if (annotationsRoute) {
+        await handleAnnotations(req, res, annotationsRoute[1], annotationsRoute[2])
+        return
+      }
       const [, id, operation] = /^library\/([a-f0-9]{32})\/(pdf|progress|session|name)$/.exec(route) || []
       if (operation === 'pdf' && req.method === 'GET') {
         const book = record(await readState(), id)
