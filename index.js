@@ -79,15 +79,15 @@ async function* answerBookQuestion(ctx, { book, history, turn, signal }) {
 }
 
 export function apply(ctx) {
-  const library = createLibraryHandler(ctx.connection, undefined, request => answerBookQuestion(ctx, request))
+  const library = createLibraryHandler(undefined, request => answerBookQuestion(ctx, request))
   ctx.effect(() => ctx.webServer.register({
     kind: 'prefix',
     path: prefix.slice(0, -1),
-    handler: async (req, res) => {
+    handler: async (req, res, peer) => {
       const pathname = req.url?.split('?')[0] ?? ''
       const route = pathname.slice(prefix.length)
       if (pathname.startsWith(prefix) && (route === 'library' || route.startsWith('library/'))) {
-        await library(req, res, route, new URL(req.url, 'http://dsh.local').searchParams)
+        await library(req, res, route, new URL(req.url, 'http://dsh.local').searchParams, peer)
         return
       }
       const entry = pathname.startsWith(prefix) ? asset(pathname.slice(prefix.length)) : undefined

@@ -159,7 +159,7 @@ async function copyLibrary(state, source, directory, existing) {
   }
 }
 
-export function createLibraryHandler(connection, localPath = join(homedir(), '.dsh', libraryName, 'library.json'), answerQuestion) {
+export function createLibraryHandler(localPath = join(homedir(), '.dsh', libraryName, 'library.json'), answerQuestion) {
   let tail = Promise.resolve()
   const answering = new Set()
   const locationPath = join(dirname(localPath), 'location.json')
@@ -331,9 +331,8 @@ export function createLibraryHandler(connection, localPath = join(homedir(), '.d
     }
   }
 
-  return async function handleLibrary(req, res, route, query) {
-    const admission = connection.admit(req)
-    if (admission.peer?.principal.kind !== 'owner' || req.headers['x-dsh-pdf-study'] !== '1') {
+  return async function handleLibrary(req, res, route, query, peer) {
+    if (peer?.principal.kind !== 'owner' || req.headers['x-dsh-pdf-study'] !== '1') {
       json(res, 403, { error: '请在已登录的本机 DSH 中使用阅读台。' })
       return
     }
