@@ -1320,11 +1320,12 @@ window.__ModuleLoader__.load({
 
       async function saveDirectory(event) {
         event.preventDefault()
+        if (busy || !directoryDraft.trim()) return
         setStatus('')
         setBusy(true)
         try {
-          const { directory } = await libraryRequest('/directory', { method: 'PUT', data: { directory: directoryDraft } })
-          setState(previous => ({ ...previous, directory }))
+          const saved = await libraryRequest('/directory', { method: 'PUT', data: { directory: directoryDraft } })
+          setState(saved)
           setDirectoryDraft(null)
         } catch (error) {
           setStatus(error.message)
@@ -1364,18 +1365,21 @@ window.__ModuleLoader__.load({
           }, collapsed ? '展开书目' : '收起书目'),
           h('button', { type: 'button', disabled: busy || !state, onClick: () => picker.current?.click() }, '导入 PDF'),
           h('button', {
-            type: 'button', disabled: busy || !state, onClick: () => setDirectoryDraft(state.directory),
-          }, '保存目录'),
+            type: 'button', disabled: busy || !state, title: state?.directory, 'aria-expanded': directoryDraft !== null,
+            onClick: () => setDirectoryDraft(directoryDraft === null ? state.directory : null),
+          }, '阅读台目录'),
           h('input', { ref: picker, type: 'file', accept: 'application/pdf,.pdf', multiple: true, hidden: true, onChange: handleImport }),
         ),
         directoryDraft !== null && h('form', { className: 'dsh-pdf-library-directory', onSubmit: saveDirectory },
-          h('label', null, 'PDF 保存目录', h('input', {
+          h('label', null, '目录路径', h('input', {
             type: 'text', required: true, autoFocus: true, value: directoryDraft, disabled: busy,
+            placeholder: '~/Documents/dsh-pdf-study', onFocus: event => event.currentTarget.select(),
             onChange: event => setDirectoryDraft(event.target.value),
+            onKeyDown: event => { if (event.key === 'Escape' && !busy) setDirectoryDraft(null) },
           })),
-          h('button', { type: 'submit', disabled: busy }, '保存'),
+          h('button', { type: 'submit', disabled: busy || !directoryDraft.trim() }, busy ? '保存中…' : '保存'),
           h('button', { type: 'button', disabled: busy, onClick: () => setDirectoryDraft(null) }, '取消'),
-          h('small', null, '新导入的 PDF 将保存到此目录。'),
+          h('small', null, '填写父目录或完整路径。PDF、进度、划线、批注和问答将一起保存到 dsh-pdf-study，原文件保留作备份。'),
         ),
         status && h('p', { className: 'dsh-pdf-library-status', role: 'alert' },
           status, !state && h('button', { type: 'button', onClick: () => void refresh() }, '重试')),

@@ -1,15 +1,16 @@
 import { once } from 'node:events'
 import { createHash, randomUUID } from 'node:crypto'
-import { constants, createWriteStream } from 'node:fs'
-import { access, link, mkdir, open, readFile, realpath, rename, stat, unlink, writeFile } from 'node:fs/promises'
+import { constants, createReadStream, createWriteStream } from 'node:fs'
+import { access, copyFile, link, mkdir, mkdtemp, open, readFile, readdir, realpath, rename, rm, stat, unlink, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
 import { Transform } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
+import { isDeepStrictEqual } from 'node:util'
 
 const idPattern = /^[a-f0-9]{32}$/
 const uuidPattern = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/
-const defaultDirectory = join(homedir(), 'Documents', 'deepseek-harness', 'PDF')
+const libraryName = 'dsh-pdf-study'
 
 function fail(status, message) {
   throw Object.assign(new Error(message), { status })
@@ -97,40 +98,128 @@ async function saveUpload(req, directory, name) {
   }
 }
 
-export function createLibraryHandler(connection, statePath = join(homedir(), '.dsh', 'dsh-pdf-study', 'library.json'), answerQuestion) {
+async function readStored(path, fallback) {
+  try { return JSON.parse(await readFile(path, 'utf8')) }
+  catch (error) {
+    if (error.code !== 'ENOENT' || fallback === undefined) throw error
+    return fallback
+  }
+}
+
+async function writeStored(path, data) {
+  await mkdir(dirname(path), { recursive: true, mode: 0o700 })
+  const temporary = path + '.' + randomUUID() + '.tmp'
+  try {
+    await writeFile(temporary, JSON.stringify(data, null, 2) + '\n', { flag: 'wx', mode: 0o600 })
+    await rename(temporary, path)
+  } finally {
+    await unlink(temporary).catch(() => {})
+  }
+}
+
+function portableLibrary(state) {
+  return { ...state, directory: '.', books: state.books.map(book => ({ ...book, file: basename(book.file) })) }
+}
+
+function resolveLibrary(state, directory) {
+  if (state.directory !== '.' || !Array.isArray(state.books) || state.books.some(book =>
+    !idPattern.test(book.id) || typeof book.file !== 'string' || basename(book.file) !== book.file
+    || !book.file.toLowerCase().endsWith('.pdf'))) fail(409, '阅读台书目格式无效，请检查目录。')
+  for (const book of state.books) book.file = join(directory, book.file)
+  return { ...state, directory }
+}
+
+async function copyLibrary(state, source, directory, existing) {
+  const catalog = portableLibrary(state)
+  const conflict = () => fail(409, '目标目录已有其他内容，请选择空目录以免覆盖。')
+  if (existing && !isDeepStrictEqual(existing, catalog)) conflict()
+  const stage = existing ? directory : await mkdtemp(join(dirname(directory), '.' + libraryName + '-'))
+  try {
+    for (const book of state.books) {
+      const target = join(stage, basename(book.file))
+      if (!existing) await copyFile(book.file, target, constants.COPYFILE_EXCL)
+      const hash = createHash('sha256')
+      for await (const chunk of createReadStream(target)) hash.update(chunk)
+      if (hash.digest('hex').slice(0, 32) !== book.id) fail(409, 'PDF 内容与书目不符，请检查「' + book.name + '」。')
+      for (const section of ['annotations', 'chat']) {
+        const file = book.id + '.json'
+        const records = await readStored(join(source, section, file), null)
+        const destination = join(stage, section, file)
+        if (existing) {
+          if (!isDeepStrictEqual(records, await readStored(destination, null))) conflict()
+        } else if (records !== null) await writeStored(destination, records)
+      }
+    }
+    if (!existing) {
+      await writeStored(join(stage, 'library.json'), catalog)
+      await rename(stage, directory)
+    }
+  } finally {
+    if (!existing) await rm(stage, { recursive: true, force: true })
+  }
+}
+
+export function createLibraryHandler(connection, localPath = join(homedir(), '.dsh', libraryName, 'library.json'), answerQuestion) {
   let tail = Promise.resolve()
   const answering = new Set()
+  const locationPath = join(dirname(localPath), 'location.json')
+  let location
+  let active = 0
+  let moving
 
-  async function readStored(path, fallback) {
-    try { return JSON.parse(await readFile(path, 'utf8')) }
-    catch (error) {
-      if (error.code !== 'ENOENT') throw error
-      return fallback
-    }
+  const statePath = () => location ? join(location.directory, 'library.json') : localPath
+  async function readState() {
+    const path = statePath()
+    const state = await readStored(path, location ? undefined : { directory: '.', books: [] })
+    // 老书库的 PDF 可能分散在不同目录，用户主动迁移前沿用原路径。
+    if (!location && state.directory !== '.') return state
+    return resolveLibrary(state, dirname(path))
   }
 
-  const emptyLibrary = () => ({ directory: defaultDirectory, books: [] })
-  const readState = () => readStored(statePath, emptyLibrary())
+  function sendLibrary(res, state) {
+    json(res, 200, { ...state, books: state.books.toSorted((a, b) => b.updatedAt - a.updatedAt) })
+  }
+
+  async function changeDirectory(input) {
+    if (typeof input !== 'string' || input.includes('\0')) fail(400, '请输入阅读台目录。')
+    const value = input.trim()
+    const expanded = value.startsWith('~/') ? join(homedir(), value.slice(2)) : value
+    if (!isAbsolute(expanded)) fail(400, '请输入绝对路径或以 ~/ 开头的路径。')
+    const path = resolve(expanded)
+    const parent = basename(path) === libraryName ? dirname(path) : path
+    await mkdir(parent, { recursive: true, mode: 0o700 })
+    const directory = join(await realpath(parent), libraryName)
+    const state = await readState()
+    if (directory === state.directory && directory === dirname(statePath())) return state
+    const entries = await readdir(directory).catch(error => {
+      if (error.code !== 'ENOENT') throw error
+      return []
+    })
+    if (entries.length && !entries.includes('library.json')) fail(409, '目标目录已有内容，请选择空目录以免覆盖。')
+    const catalogPath = join(directory, 'library.json')
+    const existing = entries.length ? await readStored(catalogPath) : null
+    if (!existing || state.books.length) await copyLibrary(state, dirname(statePath()), directory, existing)
+    const saved = resolveLibrary(await readStored(catalogPath), directory)
+    await access(directory, constants.W_OK | constants.X_OK)
+    await writeStored(locationPath, { directory })
+    location = { directory }
+    return saved
+  }
 
   function updateStored(path, fallback, action) {
     const result = tail.then(async () => {
-      const data = await readStored(path, fallback)
+      const catalog = path === statePath()
+      const data = catalog ? await readState() : await readStored(path, fallback)
       const value = await action(data)
-      await mkdir(dirname(path), { recursive: true, mode: 0o700 })
-      const temporary = path + '.' + randomUUID() + '.tmp'
-      try {
-        await writeFile(temporary, JSON.stringify(data, null, 2) + '\n', { flag: 'wx', mode: 0o600 })
-        await rename(temporary, path)
-      } finally {
-        await unlink(temporary).catch(() => {})
-      }
+      const portable = catalog && data.directory === dirname(path) && data.books.every(book => dirname(book.file) === data.directory)
+      await writeStored(path, portable ? portableLibrary(data) : data)
       return value
     })
     tail = result.catch(() => {})
     return result
   }
 
-  const update = action => updateStored(statePath, emptyLibrary(), action)
+  const update = action => updateStored(statePath(), undefined, action)
 
   function record(state, id) {
     const book = idPattern.test(id) && state.books.find(value => value.id === id)
@@ -140,7 +229,7 @@ export function createLibraryHandler(connection, statePath = join(homedir(), '.d
 
   async function handleAnnotations(req, res, bookId, annotationId) {
     const book = record(await readState(), bookId)
-    const path = join(dirname(statePath), 'annotations', book.id + '.json')
+    const path = join(dirname(statePath()), 'annotations', book.id + '.json')
     if (!annotationId && req.method === 'GET') {
       await tail
       json(res, 200, { annotations: await readStored(path, []) })
@@ -182,7 +271,7 @@ export function createLibraryHandler(connection, statePath = join(homedir(), '.d
 
   async function handleChat(req, res, bookId) {
     const book = record(await readState(), bookId)
-    const path = join(dirname(statePath), 'chat', book.id + '.json')
+    const path = join(dirname(statePath()), 'chat', book.id + '.json')
     if (req.method === 'GET') {
       json(res, 200, { turns: await readStored(path, []) })
       return
@@ -249,26 +338,25 @@ export function createLibraryHandler(connection, statePath = join(homedir(), '.d
       return
     }
 
+    // 切换时让新请求等到目录落盘，避免进度和批注写入旧库。
+    while (moving) await moving
+    active++
     try {
+      if (location === undefined) location = await readStored(locationPath, null)
       if (route === 'library' && req.method === 'GET') {
-        const state = await readState()
-        json(res, 200, { ...state, books: state.books.toSorted((a, b) => b.updatedAt - a.updatedAt) })
+        sendLibrary(res, await readState())
         return
       }
       if (route === 'library/directory' && req.method === 'PUT') {
         const { directory } = await readJson(req)
-        if (typeof directory !== 'string' || directory.includes('\0')) fail(400, '请输入本机 PDF 保存目录。')
-        const value = directory.trim()
-        const expanded = value.startsWith('~/') ? join(homedir(), value.slice(2)) : value
-        if (!isAbsolute(expanded)) fail(400, '请输入绝对路径或以 ~/ 开头的路径。')
-        await mkdir(resolve(expanded), { recursive: true })
-        const path = await realpath(expanded)
-        await access(path, constants.W_OK | constants.X_OK)
-        const saved = await update(state => {
-          state.directory = path
-          return path
-        })
-        json(res, 200, { directory: saved })
+        if (active > 1) fail(409, '阅读台正在读写，请稍后重试。')
+        const change = changeDirectory(directory)
+        moving = change.catch(() => {})
+        try {
+          sendLibrary(res, await change)
+        } finally {
+          moving = null
+        }
         return
       }
       if (route === 'library/import' && req.method === 'POST') {
@@ -366,6 +454,8 @@ export function createLibraryHandler(connection, statePath = join(homedir(), '.d
       if (!res.headersSent && !res.destroyed) {
         json(res, error.status || 500, { error: error.status ? error.message : '读写阅读台失败 · ' + error.message })
       }
+    } finally {
+      active--
     }
   }
 }
